@@ -1,0 +1,16 @@
+[project]
+name = "opspilot-ml"
+version = "0.1.0"
+description = "Ticket classifier training, evaluation and scoring API"
+requires-python = ">=3.12"
+dependencies = ["opspilot-common"]
+
+[tool.uv.sources]
+opspilot-common = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/opspilot_ml"]

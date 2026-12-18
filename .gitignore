@@ -1,0 +1,63 @@
+# ============================================================
+# OpsPilot - .gitignore
+# ============================================================
+
+# --- Secrets & credentials (NEVER COMMIT) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+# GCP service account JSON keys (we use Workload Identity Federation instead)
+*-sa-key.json
+*service-account*.json
+credentials.json
+application_default_credentials.json
+
+# --- Terraform ---
+# State may contain plaintext secrets -> stored in a GCS bucket, never in Git
+*.tfstate
+*.tfstate.*
+.terraform/
+crash.log
+crash.*.log
+*.tfplan
+tfplan
+# Developer-specific local variables
+*.auto.tfvars
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+# NB: .terraform.lock.hcl MUST be committed (pins provider versions)
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# --- ML / Data (heavy artifacts -> GCS / Model Registry, not Git) ---
+data/raw/
+data/processed/
+*.joblib
+*.pkl
+mlruns/
+
+# --- Client documents (not published) ---
+projet.md
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,16 @@
+# Normalize line endings to LF for every contributor, whatever their OS.
+# Code runs on Linux (Docker images, GitHub Actions runners, Cloud Run):
+# CRLF line endings break shell scripts and Dockerfiles.
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files: never touch
+*.png binary
+*.jpg binary
+*.joblib binary
+*.pkl binary
+*.parquet binary
