@@ -15,6 +15,8 @@
   - [2f. Vérifications](#2f-vérifications)
   - [2g. Activer les API](#2g-activer-les-api)
   - [2h. Créer les ADC locales](#2h-créer-les-adc-locales)
+- [3. Bootstrap Terraform](#3-bootstrap-terraform)
+  - [3a. Le bucket du state Terraform](#3a-le-bucket-du-state-terraform)
 - [Glossaire](#glossaire)
 - [Équivalences GCP ↔ Azure ↔ AWS](#équivalences-gcp--azure--aws)
 - [Aide-mémoire des commandes](#aide-mémoire-des-commandes)
@@ -474,6 +476,304 @@ Sur AWS, `aws sso login` (ou `aws configure`), lu par la *default credential pro
 
 ---
 
+## 3. Bootstrap Terraform
+
+**Objectif de l'étape 3** : mettre en place le socle que Terraform gérera ensuite. Ce socle comprend un endroit
+sûr pour le state, les registres d'images, et l'identité de la CI (WIF et service account *deployer*).
+
+**Que veut dire « bootstrap » ?** L'expression vient de *pull oneself up by one's bootstraps* : se soulever en
+tirant sur les languettes de ses propres bottes. En informatique, c'est **le démarrage d'un système qui a besoin
+de lui-même pour fonctionner**. Le PC fait la même chose au « boot » : un petit programme charge le système, qui
+prend ensuite le relais.
+
+Pour Terraform, le paradoxe est le suivant : Terraform doit gérer **toute** l'infra, mais il a besoin de
+quelques éléments **avant** de pouvoir tourner :
+- un **bucket** pour stocker son state ;
+- des **identifiants** pour appeler GCP (les ADC en local, la WIF en CI) ;
+- les **API** qu'il appelle (activées en 2g).
+
+Le **bootstrap**, c'est cette phase de démarrage : on crée à la main le strict minimum, puis Terraform prend le
+relais pour **tout le reste**.
+
+**🗺️ Le plan de l'étape 3**
+
+| Sous-étape | Qui crée | Quoi | Pourquoi |
+|---|---|---|---|
+| **3a** | toi, à la main | bucket du state | Terraform en a besoin pour démarrer 🐔🥚 |
+| **3b** | toi, tu écris le code, guidé et relu par Claude | code `infra/terraform/envs/dev` : provider, backend `gcs`, `terraform init` | brancher Terraform sur le bucket |
+| **3c** | toi, via `terraform apply` | dépôts **Artifact Registry** (Docker + Python) | premières ressources gérées « as code » |
+| **3d** | toi, via `terraform apply` | **service account *deployer*** + rôles minimaux | l'identité que la CI utilisera |
+| **3e** | toi, via `terraform apply` | **Workload Identity Federation** (pool + provider GitHub) | la CI s'authentifie sans clé |
+
+À partir de 3b, **plus rien ne se crée à la main** : chaque ressource est décrite dans le code, relue, puis
+appliquée. On peut la reproduire (pour `prod` par exemple) et retrouver son historique dans Git.
+
+### 3a. Le bucket du state Terraform
+
+#### Qu'est-ce que le state ?
+
+Terraform fonctionne en comparant **trois choses** :
+
+```
+  Code (.tf)              State (terraform.tfstate)          Réalité (GCP)
+  « ce que je veux »      « ce que j'ai créé et ses IDs »    « ce qui existe vraiment »
+        └───────────────────────┬──────────────────────────────────┘
+                        terraform plan
+           = différence → liste des créations, modifications, suppressions
+```
+
+Le **state** est un fichier JSON qui sert de **mémoire** à Terraform. Il fait le lien entre chaque bloc
+du code (`google_storage_bucket.images`) et la vraie ressource dans GCP (son ID). Sans state, Terraform ne sait
+pas ce qu'il a déjà créé : il essaierait de tout recréer, ou ne saurait pas quoi supprimer.
+
+#### Pourquoi le stocker dans un bucket, et pas sur le PC ?
+
+| Problème si le state est local | Ce que le bucket apporte |
+|---|---|
+| Le PC tombe en panne ou le fichier est effacé : Terraform « oublie » toute l'infra | stockage durable chez Google, avec **versioning** pour revenir en arrière |
+| La CI (GitHub Actions) ne voit pas le fichier du PC | tout le monde lit **le même** state |
+| Deux `terraform apply` en même temps corrompent le state | **verrou** (*lock*) : le backend GCS crée un objet `.tflock` pendant l'apply, et le second attend ou échoue |
+| Le state contient parfois des **secrets en clair** (mots de passe générés, clés) | bucket **privé**, accès contrôlé par IAM, jamais dans Git |
+
+Dans Terraform, l'endroit où vit le state s'appelle le **backend**. Ici, ce sera le backend `gcs`.
+
+#### 🐔🥚 Pourquoi créer ce bucket à la main ?
+
+Terraform a besoin du bucket **pour démarrer**, puisqu'il y lit son state. Il ne peut donc pas le créer
+lui-même dans la même configuration. Le bucket de state est la **seule ressource créée à la main**, avec les
+options de sécurité ci-dessous, et documentée ici. (Variante possible plus tard : l'importer dans une config
+Terraform séparée, dite « bootstrap ».)
+
+#### 🗂️ Un bucket, c'est comme un dossier sur mon PC ?
+
+**Oui pour l'intuition, non pour le fonctionnement.** L'image la plus juste n'est pas un dossier, mais un
+**disque** (comme `D:\`) : c'est au niveau du bucket qu'on choisit l'emplacement, la sécurité et les options. À
+l'intérieur, on range des **objets** (des fichiers).
+
+| | Dossier sur le PC | Bucket Cloud Storage |
+|---|---|---|
+| **Nom** | unique dans son dossier parent | **unique au monde**, tous clients GCP confondus |
+| **Sous-dossiers** | vrais dossiers | **illusion** : `logs/2026/a.txt` est un seul nom contenant des `/` (sauf HNS) |
+| **Modifier un fichier** | on l'ouvre et on change une ligne | **impossible** : un objet est **immuable**, on le remplace en entier (d'où l'intérêt du versioning) |
+| **Accès** | explorateur de fichiers, chemin `C:\...` | **API HTTP** (`gcloud storage`, SDK, console) : `gs://bucket/objet` |
+| **Droits** | droits Windows sur le dossier | **IAM** au niveau du bucket (UBLA) |
+| **Taille** | limitée par le disque | **illimitée** ; on paie au Go stocké |
+| **Réglages propres** | quasiment aucun | emplacement, classe, versioning, cycle de vie, soft delete, chiffrement |
+| **Durabilité** | perdue si le disque meurt | données **répliquées** sur plusieurs zones (durabilité « onze 9 » : 99,999999999 %) |
+
+**🎯 À retenir** : un bucket est un **conteneur d'objets** accessible par **API**. Il est plat et ses objets ne
+se modifient pas en place. C'est du **stockage objet**, une des trois familles ci-dessous.
+
+#### 🧱 Les 3 familles de stockage cloud
+
+**1. Stockage objet : la consigne de gare** (GCP : **Cloud Storage**)
+
+On dépose un sac et on reçoit un ticket, qui joue le rôle du nom de l'objet. On ne peut pas modifier le sac
+pendant qu'il est à la consigne : pour changer son contenu, on le **reprend en entier** et on en **redépose un
+nouveau**. La consigne est immense, et on paie au volume.
+- **Comment on y accède** : par **API HTTP**, avec `PUT` pour déposer et `GET` pour récupérer, depuis n'importe où sur Internet.
+- **Exemples du quotidien** : les photos d'Instagram, les vidéos de Netflix, les sauvegardes, les archives de logs.
+- **Dans OpsPilot** : le **state Terraform**, les **données brutes** ingérées (CSV, JSON, Parquet) avant
+  BigQuery, les **modèles ML** entraînés, et éventuellement les **documents** de la base de connaissances de l'agent.
+- **Forces** : illimité, très durable, très bon marché (environ 0,02 $ par Go et par mois), accessible de partout.
+- **Limites** : pas de modification en place, pas de vrais dossiers, latence de quelques dizaines de ms par requête.
+
+**2. Stockage fichier : le lecteur réseau de l'entreprise** (GCP : **Filestore**)
+
+C'est le `S:\Partage` du bureau : plusieurs ordinateurs voient **le même dossier en même temps**, avec de vrais
+sous-dossiers. On ouvre un fichier, on modifie une ligne, et les autres voient la modification.
+- **Comment on y accède** : on **monte** le partage comme un dossier local, via le protocole **NFS** (ou SMB sous Windows),
+  puis on utilise des chemins classiques (`/mnt/partage/rapport.docx`).
+- **Exemples** : une vieille application qui exige un chemin de fichiers, plusieurs serveurs web qui partagent
+  les images uploadées d'un site WordPress, des fichiers de calcul scientifique ou de rendu 3D.
+- **Dans OpsPilot** : **non utilisé**. Nos services sont conçus pour le cloud et passent par des API.
+- **Forces** : compatible avec toutes les applications « classiques », partage entre machines, modification en place.
+- **Limites** : **cher**. Filestore impose une taille minimale (1 Tio en offre de base), soit environ **200 $ par mois
+  au minimum**. Il est aussi rattaché à un réseau VPC.
+
+**3. Stockage bloc : le disque dur branché dans la machine** (GCP : **Persistent Disk / Hyperdisk**)
+
+C'est un **disque brut**, comme un SSD neuf : il ne connaît ni fichiers ni dossiers, seulement des **blocs** numérotés.
+C'est le système d'exploitation de la VM qui le **formate** (ext4, NTFS) et y crée des fichiers.
+- **Comment on y accède** : il est **attaché à une VM**, en général une seule à la fois, et apparaît comme un disque local (`/dev/sdb`, `D:\`).
+- **Exemples** : le disque système d'une VM, les fichiers de données d'une base PostgreSQL installée sur une VM.
+  Cloud SQL utilise aussi des disques bloc, mais Google les gère pour toi.
+- **Dans OpsPilot** : **pas directement**. Cloud Run est *serverless* : pas de VM, donc pas de disque à gérer.
+  Firestore et BigQuery gèrent leur propre stockage.
+- **Forces** : **latence très faible** (sous la milliseconde), idéal pour les bases de données et les écritures fréquentes.
+- **Limites** : lié à une VM et à une zone, taille réservée à l'avance et payée même si vide
+  (environ 0,04 $ par Go et par mois en HDD standard, environ 0,17 $ en SSD).
+
+**📊 Comparatif**
+
+| | Objet | Fichier | Bloc |
+|---|---|---|---|
+| **Image** | consigne de gare | lecteur réseau partagé | disque dur interne |
+| **Service GCP** | Cloud Storage | Filestore | Persistent Disk / Hyperdisk |
+| **Unité** | objet (fichier + métadonnées) | fichier dans des dossiers | bloc brut |
+| **Accès** | API HTTP | montage NFS / SMB | attaché à une VM |
+| **Modification en place** | ❌ remplacement entier | ✅ | ✅ |
+| **Partage entre machines** | ✅ tout le monde, par API | ✅ plusieurs VM montées | ⚠️ une VM en général |
+| **Performance** | débit élevé, latence en ms | moyenne | latence très faible |
+| **Taille** | illimitée | provisionnée (min. 1 Tio) | provisionnée |
+| **Prix indicatif** | ~0,02 $/Go/mois | ~0,20 $/Go/mois | ~0,04 à 0,17 $/Go/mois |
+| **Azure** | Blob Storage | Azure Files | Managed Disks |
+| **AWS** | S3 | EFS | EBS |
+
+**🧭 Comment choisir ?**
+1. Les données sont-elles écrites une fois puis lues, et accessibles par API ? → **objet** (90 % des cas en cloud natif).
+2. Une application existante exige un **chemin de fichiers partagé** entre plusieurs machines ? → **fichier**.
+3. Une **VM** ou une base de données autogérée a besoin d'un **disque rapide** ? → **bloc**.
+
+**🔗 Lien avec Cloud Run** : le disque d'un conteneur Cloud Run est **en mémoire et éphémère**. Il disparaît
+quand l'instance s'arrête. C'est pour ça que les services doivent être **stateless** : tout ce qui doit durer va
+dans Cloud Storage, Firestore ou BigQuery. (Cloud Run peut aussi **monter un bucket** comme un dossier via
+*Cloud Storage FUSE*, mais ça reste du stockage objet, avec ses limites.)
+
+**🎯 À retenir pour un entretien** : « Objet pour les données et les artefacts (state, modèles, data lake), bloc
+pour les disques de VM et les bases autogérées, fichier seulement quand une application a besoin d'un partage
+POSIX. En cloud natif, on privilégie l'objet avec des services managés, et on garde les conteneurs stateless. »
+
+#### Les options du bucket, une par une
+
+| Option | Valeur | Pourquoi |
+|---|---|---|
+| **Nom** | `opspilot-dev-518111-tfstate` | Les noms de buckets sont **uniques au monde**, tous clients GCP confondus : on préfixe par l'ID du projet. Un nom ne se change pas après coup. |
+| **Emplacement** | région `europe-west1` | Même région que le reste. Un bucket **régional** est moins cher qu'un multi-régional. L'emplacement ne se change pas non plus. |
+| **Classe de stockage** | `STANDARD` | Le state est lu à chaque `plan`. Les classes « froides » (Nearline, Coldline, Archive) facturent chaque lecture et imposent une durée minimale de stockage. |
+| **Accès uniforme** (*Uniform bucket-level access*, UBLA) | activé | Les droits se gèrent **uniquement par IAM**, au niveau du bucket. Les **ACL** par objet, ancien système source d'erreurs, sont désactivées. |
+| **Blocage de l'accès public** (*Public access prevention*, PAP) | appliqué (*enforced*) | Même par erreur, personne ne pourra rendre le bucket public (`allUsers`). C'est un **garde-fou**, en plus de l'IAM. |
+| **Gestion des versions** (*Object versioning*) | activée | Chaque écriture du state garde l'ancienne version : on peut restaurer un state corrompu. |
+| **Suppression réversible** (*Soft delete*) | 7 jours (défaut) | Un objet supprimé reste récupérable 7 jours. C'est une protection complémentaire du versioning. |
+| **Chiffrement** | clé gérée par Google (défaut) | Toutes les données GCS sont chiffrées au repos. Une clé gérée par soi (CMEK, via Cloud KMS) est inutile ici. |
+
+#### 🖥️ Console
+
+☰ → **Cloud Storage** → **Buckets** → **Créer**, puis :
+1. **Nom** : `opspilot-dev-518111-tfstate`.
+2. **Emplacement** : type **Region**, puis `europe-west1 (Belgique)`.
+3. **Optimiser le stockage pour les charges de travail utilisant beaucoup de données** : **ne rien cocher**
+   (voir l'encadré ci-dessous).
+4. **Classe de stockage** : **Standard**. Ne pas choisir *Autoclass*.
+5. **Contrôle des accès** : cocher **« Appliquer la protection contre l'accès public sur ce bucket »**, puis choisir
+   **Uniforme**.
+6. **Protection des données** : laisser la **suppression réversible** par défaut (7 jours) et cocher
+   **Gestion des versions des objets**.
+7. **Créer**. Si la console demande confirmation pour la protection contre l'accès public, confirmer.
+
+> **📦 L'option « Optimiser le stockage pour les charges de travail utilisant beaucoup de données »**
+>
+> Cette section propose l'**espace de noms hiérarchique** (*Hierarchical namespace*, HNS).
+> - **Par défaut**, un bucket est **plat** : les « dossiers » n'existent pas vraiment. `logs/2026/a.txt` est un seul
+>   nom d'objet qui contient des `/`. Renommer un « dossier » oblige donc à copier puis supprimer chaque objet.
+> - **Avec HNS**, les dossiers sont de **vrais dossiers**, comme sur un disque. Renommer ou déplacer un dossier est
+>   instantané (atomique), et le débit est meilleur pour les gros traitements de données.
+> - **Pour qui ?** Les **data lakes**, Spark ou Hadoop, et l'entraînement d'IA sur des millions de fichiers.
+>
+> **Pour le state : ne pas l'activer.**
+> 1. Un bucket HNS **ne supporte pas le versioning des objets**, or c'est notre filet de sécurité pour le state.
+> 2. Le state, c'est quelques fichiers de quelques Ko : il n'y a rien à optimiser.
+> 3. Ce choix se fait **à la création et ne se change plus** après.
+>
+> Équivalent Azure : **ADLS Gen2** (*hierarchical namespace* d'un Storage Account). AWS : **S3 Express One Zone**
+> (*directory buckets*).
+>
+> Une option **Anywhere Cache** (cache SSD par zone, pour les lectures intensives) peut aussi apparaître dans cette
+> section : elle est payante, et inutile ici.
+
+#### ⌨️ gcloud
+
+La création ne propose pas d'option de versioning : il faut **deux commandes**.
+```bash
+# 1. créer le bucket
+gcloud storage buckets create gs://opspilot-dev-518111-tfstate \
+  --location=europe-west1 \
+  --default-storage-class=STANDARD \
+  --uniform-bucket-level-access \
+  --public-access-prevention
+
+# 2. activer le versioning
+gcloud storage buckets update gs://opspilot-dev-518111-tfstate --versioning
+```
+Sous PowerShell, il faut utiliser `gcloud.cmd` et remplacer les `\` de fin de ligne par des **backticks** `` ` ``,
+ou tout écrire sur une seule ligne.
+
+#### ✅ Vérification
+```bash
+gcloud storage buckets describe gs://opspilot-dev-518111-tfstate \
+  --format="yaml(name,location,default_storage_class,uniform_bucket_level_access,public_access_prevention,versioning_enabled,soft_delete_policy,lifecycle_config)"
+```
+Résultat attendu : `location: EUROPE-WEST1`, `default_storage_class: STANDARD`,
+`uniform_bucket_level_access: true`, `public_access_prevention: enforced`, `versioning_enabled: true`,
+`retentionDurationSeconds: '604800'` (7 jours), et une seule règle de cycle de vie, `numNewerVersions: 10`
+(voir ci-dessous).
+
+Dans la console : **Cloud Storage → Buckets → le bucket → onglet Configuration**.
+
+#### 🔄 Le cycle de vie (*lifecycle*) des versions
+
+Le **cycle de vie** est un ensemble de **règles automatiques** que GCS applique aux objets, environ une fois par
+jour (de façon asynchrone) : supprimer, ou changer de classe de stockage, selon des conditions.
+
+**⚠️ Piège rencontré** : quand on coche *Gestion des versions des objets*, la console propose « nombre maximal
+de versions » et « expiration des versions non actuelles ». Elle les convertit en règles de cycle de vie.
+Avec les valeurs proposées, on a obtenu :
+
+```yaml
+rule:
+- action: {type: Delete}
+  condition: {isLive: false, numNewerVersions: 1}      # toute version non actuelle a ≥ 1 version plus récente → tout est supprimé
+- action: {type: Delete}
+  condition: {daysSinceNoncurrentTime: 1}              # et de toute façon, après 1 jour
+```
+
+Résultat : **toutes les anciennes versions du state disparaissent**. Il ne reste que les 7 jours de soft delete.
+Le versioning est activé, mais il ne sert presque à rien.
+
+**Règle retenue pour le state** : garder les **10 dernières versions précédentes**, sans limite de durée.
+`numNewerVersions: 10` supprime une version dès que 10 versions plus récentes existent.
+
+- **Console** : bucket → onglet **Cycle de vie** → supprimer les règles existantes → **Ajouter une règle** →
+  action **Supprimer l'objet** → condition **Nombre de versions plus récentes = 10** → **Créer**.
+- **gcloud** : écrire la règle dans un fichier JSON, puis l'appliquer.
+  ```json
+  {"rule": [{"action": {"type": "Delete"}, "condition": {"isLive": false, "numNewerVersions": 10}}]}
+  ```
+  ```bash
+  gcloud storage buckets update gs://opspilot-dev-518111-tfstate --lifecycle-file=lifecycle.json
+  ```
+
+**Leçon** : la console ajoute parfois des réglages « utiles » par défaut. Il faut **toujours vérifier la
+configuration réelle** avec `describe` après une création à la main.
+
+#### ⚠️ Pièges
+- **Nom déjà pris** (`409 ... already exists`) : quelqu'un dans le monde utilise déjà ce nom. Il faut en choisir un autre.
+- **Ne jamais modifier le state à la main** ni le supprimer. Si besoin, on passe par `terraform state ...`.
+- **Supprimer le bucket = perdre la mémoire de Terraform.** L'infra continue d'exister, mais Terraform ne la
+  connaît plus.
+- Le versioning garde **toutes** les versions. Pour un state de quelques Ko, c'est négligeable. Sur de gros
+  volumes, il faudrait une **règle de cycle de vie** pour purger les vieilles versions.
+- Le projet a une **IAM au niveau projet** : en tant que propriétaire, tu as accès au bucket. Plus tard, le
+  *deployer* recevra un rôle **sur ce bucket uniquement** (moindre privilège).
+
+#### 💰 Coût
+- Stockage Standard à `europe-west1` : environ **0,02 $ par Go et par mois**. Un state de quelques Ko coûte
+  donc une fraction de centime.
+- ⚠️ Le niveau gratuit permanent de Cloud Storage (5 Go) ne concerne que **certaines régions américaines**
+  (`us-east1`, `us-west1`, `us-central1`). En Europe, c'est payant, mais négligeable ici.
+- Les opérations (lectures et écritures) sont facturées par milliers : quelques centimes au plus sur tout le projet.
+
+**🎯 À retenir pour un entretien** : « Le state Terraform est la mémoire de l'infra. Je le stocke dans un
+bucket GCS privé, versionné, avec accès uniforme IAM et blocage de l'accès public. Le backend gcs fournit le
+verrouillage, ce qui évite deux apply concurrents. C'est la seule ressource créée à la main, parce que
+Terraform en a besoin pour démarrer. »
+
+**Équivalences** : sur Azure, un **Storage Account** avec un **Blob container** et le backend `azurerm` (verrou par
+*lease* du blob). Sur AWS, un **bucket S3** avec le backend `s3` (verrou natif `use_lockfile`, autrefois une
+table DynamoDB).
+
+---
+
 ## Glossaire
 
 | Terme | Définition |
@@ -494,6 +794,17 @@ Sur AWS, `aws sso login` (ou `aws configure`), lu par la *default credential pro
 | **Cloud Shell** | Terminal dans le navigateur (icône `>_` de la console) : VM temporaire avec gcloud, Terraform et 5 Go de disque persistant, gratuite |
 | **Refresh token** | Secret de longue durée stocké dans le fichier ADC, échangé contre des jetons d'accès courts (environ 1 h) |
 | **Impersonation** | Emprunter temporairement l'identité d'un service account (API `iamcredentials`), sans clé |
+| **State Terraform** | Fichier JSON où Terraform note les ressources qu'il gère et leurs IDs : sa « mémoire » |
+| **Backend** | Endroit où Terraform stocke son state (`local`, `gcs`, `s3`, `azurerm`…) |
+| **Lock (verrou)** | Empêche deux `terraform apply` simultanés sur le même state |
+| **Bucket** | Conteneur d'objets (fichiers) dans Cloud Storage, au nom unique au monde |
+| **UBLA** | *Uniform bucket-level access* : droits gérés uniquement par IAM au niveau du bucket, sans ACL |
+| **PAP** | *Public access prevention* : interdit de rendre un bucket public, même par erreur |
+| **Object versioning** | Conserve les anciennes versions d'un objet à chaque écrasement ou suppression |
+| **Soft delete** | Rétention des objets supprimés pendant une durée donnée (7 jours par défaut) |
+| **HNS** | *Hierarchical namespace* : bucket avec de vrais dossiers (renommage atomique), pour data lakes et IA ; incompatible avec le versioning |
+| **Lifecycle (cycle de vie)** | Règles automatiques de GCS (supprimer, changer de classe) selon l'âge, le nombre de versions… |
+| **Classe de stockage** | Standard, Nearline, Coldline, Archive : moins cher à stocker, plus cher à lire |
 | **Moindre privilège** | N'accorder à une identité que les droits strictement nécessaires à sa tâche |
 
 ---
@@ -509,6 +820,11 @@ Sur AWS, `aws sso login` (ou `aws configure`), lu par la *default credential pro
 | Identité applicative | Service account | Managed Identity / Service Principal | IAM Role |
 | Identifiants par défaut | ADC | DefaultAzureCredential | Default credential provider chain |
 | Activer un service | `gcloud services enable` | `az provider register` | — (actif d'office) |
+| Stockage objet | Cloud Storage (bucket) | Blob Storage (Storage Account + container) | S3 (bucket) |
+| Stockage fichier (NFS/SMB) | Filestore | Azure Files | EFS (NFS), FSx (SMB…) |
+| Stockage bloc | Persistent Disk / Hyperdisk | Managed Disks | EBS |
+| Backend Terraform distant | `gcs` | `azurerm` | `s3` |
+| Blocage de l'accès public | Public access prevention | `allowBlobPublicAccess = false` | S3 Block Public Access |
 
 *(Ce tableau sera complété à chaque nouveau service.)*
 
@@ -541,4 +857,12 @@ gcloud billing budgets list --billing-account=<ID> --billing-project=<PROJECT_ID
 gcloud services list --enabled                # API actives du projet
 gcloud services enable <API> [<API>...]       # activer
 gcloud services disable <API>                 # ⚠️ peut supprimer des ressources
+
+# --- Cloud Storage ---
+gcloud storage buckets list                                   # buckets du projet
+gcloud storage buckets create gs://<NOM> --location=<REGION> --uniform-bucket-level-access --public-access-prevention
+gcloud storage buckets update gs://<NOM> --versioning         # activer le versioning
+gcloud storage buckets describe gs://<NOM>                    # configuration
+gcloud storage ls gs://<NOM>                                  # objets
+gcloud storage ls --all-versions gs://<NOM>/**                # objets + anciennes versions
 ```

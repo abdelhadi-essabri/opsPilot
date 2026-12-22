@@ -48,7 +48,7 @@ environment, Terraform with remote state, keyless CI/CD authentication and a fir
 
 | Resource | Expected monthly cost |
 |---|---|
-| State bucket (a few KB) | ~$0 (free tier) |
+| State bucket (a few KB, Standard, `europe-west1`) | < $0.01 (the Cloud Storage free tier only covers some US regions) |
 | Artifact Registry (< 0.5 GB) | ~$0 (free tier) |
 | WIF, IAM, budgets | Free |
 | **Total** | **~$0** |
