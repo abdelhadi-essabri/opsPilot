@@ -13,6 +13,7 @@
   - [2d. Budget et alertes](#2d-budget-et-alertes)
   - [2e. Région](#2e-choisir-la-région)
   - [2f. Vérifications](#2f-vérifications)
+  - [2g. Activer les API](#2g-activer-les-api)
 - [Glossaire](#glossaire)
 - [Équivalences GCP ↔ Azure ↔ AWS](#équivalences-gcp--azure--aws)
 - [Aide-mémoire des commandes](#aide-mémoire-des-commandes)
@@ -249,6 +250,110 @@ gcloud billing projects describe <PROJECT_ID>            # billingEnabled: true
 gcloud billing budgets list --billing-account=<ID>       # le budget et ses seuils
 ```
 
+⚠️ `gcloud billing budgets list` exige que l'API `billingbudgets.googleapis.com` soit activée dans un
+projet, qui sert de **projet de quota** : `--billing-project=<PROJECT_ID>`. Sinon, l'erreur `SERVICE_DISABLED`
+apparaît. La console, elle, affiche les budgets sans cette condition.
+
+---
+
+### 2g. Activer les API
+
+**Concept** : sur GCP, chaque service (Cloud Run, Artifact Registry, IAM…) est une **API** qu'il faut
+**activer projet par projet** avant de l'utiliser. Un projet neuf n'en active qu'une poignée par défaut
+(BigQuery, Logging, Monitoring, Storage…).
+
+**Principe** : activer **seulement ce qui sert**, au moment où ça sert. Chaque API active élargit la
+surface d'attaque et peut créer des ressources cachées : l'API Compute crée par exemple le VPC « default ».
+
+**🐔🥚 Pourquoi à la main et pas en Terraform ?** Terraform peut activer des API
+(`google_project_service`), mais il a lui-même besoin de quelques API pour fonctionner. On active donc
+à la main le **socle minimal** de l'étape 3. Les API suivantes (Cloud Run, Vertex AI…) seront déclarées
+dans Terraform.
+
+**Les API du Sprint 0**
+
+| API | Rôle | Sert à |
+|---|---|---|
+| `cloudresourcemanager.googleapis.com` | lire et modifier le projet et sa politique IAM | Terraform (`google_project_iam_*`) |
+| `iam.googleapis.com` | service accounts, rôles, pools WIF | service account *deployer*, WIF |
+| `iamcredentials.googleapis.com` | jetons courts d'un service account (impersonation) | la CI qui agit « en tant que » *deployer* |
+| `sts.googleapis.com` | *Security Token Service* : échange un jeton externe (OIDC GitHub) contre un jeton Google | WIF |
+| `artifactregistry.googleapis.com` | registres d'images Docker et de paquets Python | images des services |
+| `storage.googleapis.com` | Cloud Storage | bucket du state Terraform (**déjà active**) |
+
+**🔗 Comment ces API s'enchaînent : le trajet d'un déploiement par la CI**
+
+Le but du Sprint 0 : **GitHub Actions déploie sur GCP sans aucune clé ni mot de passe stocké.**
+
+```
+GitHub Actions                 GCP
+──────────────                 ───
+1. "Je suis le repo X,     →  sts.googleapis.com
+   voici mon jeton OIDC"       vérifie le jeton GitHub (règles WIF dans iam.googleapis.com)
+                               et rend un jeton Google temporaire
+2. "Je veux agir en tant   →  iamcredentials.googleapis.com
+   que le SA deployer"         fournit un jeton court (environ 1 h) du service account deployer
+3. "Je pousse mon image    →  artifactregistry.googleapis.com
+   Docker"                     stocke l'image, que Cloud Run ira chercher
+```
+
+**Une image par API pour retenir**
+- **`iam`**, l'**annuaire** : qui existe (service accounts, pools WIF) et qui a le droit de faire quoi (rôles).
+- **`sts`**, le **bureau de change** : il convertit un jeton émis par GitHub, que Google ne reconnaît pas par
+  défaut, en jeton Google. C'est le cœur de la WIF.
+- **`iamcredentials`**, le **badge visiteur** : il permet d'emprunter l'identité d'un service account le temps
+  d'une action (*impersonation*). C'est ce qui remplace les **clés JSON**, cause n°1 des compromissions cloud
+  quand elles fuient dans un repo.
+- **`artifactregistry`**, l'**entrepôt** : il stocke les images Docker (et les paquets Python) des services.
+- **`cloudresourcemanager`**, le **gestionnaire du projet** : il permet de lire le projet et de modifier sa
+  politique IAM. Terraform en a besoin pour attribuer des rôles.
+- **`storage`** (déjà active), le **coffre** : il accueillera le **state Terraform** (le fichier où Terraform note
+  ce qu'il a créé).
+
+**🎯 À retenir pour un entretien** : « Activer une API, c'est ouvrir une porte, sans rien créer. J'active le
+minimum, au moment où j'en ai besoin, et je déclare ensuite les API dans Terraform pour qu'elles soient tracées
+dans le code. »
+
+**🖥️ Console** : ☰ → **API et services** → **Bibliothèque** → rechercher l'API → **Activer**.
+Pour la liste des API actives : **API et services** → **API et services activés**.
+
+**⌨️ gcloud** (une seule commande pour plusieurs API ; compter 1 à 2 minutes)
+```bash
+gcloud services enable \
+  cloudresourcemanager.googleapis.com \
+  iam.googleapis.com \
+  iamcredentials.googleapis.com \
+  sts.googleapis.com \
+  artifactregistry.googleapis.com
+```
+
+**✅ Vérification**
+```bash
+gcloud services list --enabled \
+  --filter="config.name=(iam.googleapis.com OR iamcredentials.googleapis.com OR sts.googleapis.com OR artifactregistry.googleapis.com OR cloudresourcemanager.googleapis.com)" \
+  --format="value(config.name)"
+```
+Résultat attendu : les 5 noms d'API, un par ligne.
+
+⚠️ Il faut filtrer sur le **nom exact** (`=`). L'ancienne forme `config.name:iam` (correspondance partielle) affiche
+un avertissement : gcloud va l'abandonner.
+
+**Le service agent n'apparaît pas tout de suite** : celui d'Artifact Registry n'est créé qu'à la **première
+utilisation** de l'API (création d'un dépôt). Juste après l'activation, il est donc normal de ne pas le voir dans l'IAM.
+
+⚠️ **Pièges**
+- **Désactiver** une API peut **supprimer** les ressources qui en dépendent. Il faut toujours vérifier avant.
+- L'activation se propage en **quelques minutes** : une commande lancée juste après peut encore répondre `SERVICE_DISABLED`.
+- Certaines API créent un **agent de service** (*service agent*), un service account géré par Google, par ex.
+  `service-<NUMÉRO>@gcp-sa-artifactregistry.iam.gserviceaccount.com`. C'est normal, il ne faut pas le supprimer.
+- Quand gcloud demande `Would you like to enable and retry? (y/N)`, répondre `y` active l'API.
+  Il faut le faire en connaissance de cause.
+
+💰 **Coût** : activer une API est **gratuit**. Seule l'utilisation est facturée.
+
+**Équivalences** : sur Azure, c'est l'**enregistrement d'un Resource Provider** (`az provider register
+--namespace Microsoft.ContainerRegistry`). Sur AWS, il n'y a pas d'équivalent : les services sont disponibles d'office.
+
 ---
 
 ## Glossaire
@@ -264,6 +369,10 @@ gcloud billing budgets list --billing-account=<ID>       # le budget et ses seui
 | **Scale-to-zero** | Le service s'éteint sans trafic, donc 0 € au repos (Cloud Run) |
 | **Drift** | Écart entre l'infrastructure décrite dans le code et la réalité |
 | **Landing zone** | Socle commun (projets, réseau, IAM, facturation) préparé par l'équipe plateforme |
+| **API (activation)** | Un service GCP doit être activé dans un projet avant usage (`gcloud services enable`) |
+| **Projet de quota** | Projet auquel sont imputés les quotas d'un appel d'API fait avec des identifiants utilisateur |
+| **STS** | *Security Token Service* : échange un jeton externe contre un jeton Google (brique de la WIF) |
+| **Service agent** | Service account géré par Google, créé à l'activation de certaines API |
 
 ---
 
@@ -277,6 +386,7 @@ gcloud billing budgets list --billing-account=<ID>       # le budget et ses seui
 | CLI | gcloud | az | aws |
 | Identité applicative | Service account | Managed Identity / Service Principal | IAM Role |
 | Identifiants par défaut | ADC | DefaultAzureCredential | Default credential provider chain |
+| Activer un service | `gcloud services enable` | `az provider register` | — (actif d'office) |
 
 *(Ce tableau sera complété à chaque nouveau service.)*
 
@@ -300,5 +410,10 @@ gcloud projects describe <PROJECT_ID>
 gcloud billing accounts list
 gcloud billing projects link <PROJECT_ID> --billing-account=<ID>
 gcloud billing projects describe <PROJECT_ID>
-gcloud billing budgets list --billing-account=<ID>
+gcloud billing budgets list --billing-account=<ID> --billing-project=<PROJECT_ID>
+
+# --- API ---
+gcloud services list --enabled                # API actives du projet
+gcloud services enable <API> [<API>...]       # activer
+gcloud services disable <API>                 # ⚠️ peut supprimer des ressources
 ```
