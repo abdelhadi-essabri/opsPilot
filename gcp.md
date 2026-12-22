@@ -14,6 +14,7 @@
   - [2e. Région](#2e-choisir-la-région)
   - [2f. Vérifications](#2f-vérifications)
   - [2g. Activer les API](#2g-activer-les-api)
+  - [2h. Créer les ADC locales](#2h-créer-les-adc-locales)
 - [Glossaire](#glossaire)
 - [Équivalences GCP ↔ Azure ↔ AWS](#équivalences-gcp--azure--aws)
 - [Aide-mémoire des commandes](#aide-mémoire-des-commandes)
@@ -55,6 +56,20 @@ gcloud --version          # versions des composants
 gcloud components list    # composants installés ou disponibles
 gcloud config list        # configuration active (compte, projet, région)
 ```
+
+⚠️ **Piège Windows : « l'exécution de scripts est désactivée sur ce système »**
+
+Sous Windows, gcloud est livré en **trois lanceurs** dans `google-cloud-sdk\bin` : `gcloud.ps1` (PowerShell),
+`gcloud.cmd` (invite de commandes) et `gcloud` (script bash, pour Git Bash). Quand on tape `gcloud` dans
+PowerShell, c'est le `.ps1` qui est choisi. Or la **politique d'exécution** de PowerShell (*Execution Policy*)
+interdit souvent les scripts `.ps1` sur un poste d'entreprise : c'est l'erreur `PSSecurityException`.
+
+Solutions sans droits administrateur, de la plus simple à la plus intrusive :
+1. **Appeler le lanceur `.cmd`**, qui n'est pas soumis à cette politique : `gcloud.cmd auth list`.
+2. Utiliser **Git Bash**, ou le `!` de Claude Code, qui passe par le lanceur bash.
+3. Autoriser les scripts pour **son seul compte** : `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+   Cette commande ne demande pas d'être admin, mais elle modifie un réglage de sécurité, et une stratégie de
+   groupe (GPO) de l'entreprise peut la bloquer. Mieux vaut demander à l'IT avant.
 
 ---
 
@@ -356,6 +371,109 @@ utilisation** de l'API (création d'un dépôt). Juste après l'activation, il e
 
 ---
 
+### 2h. Créer les ADC locales
+
+**Concept** (rappel de [2a](#2a-authentification--deux-logins-deux-usages)) : `gcloud auth login` donne des
+identifiants à l'**outil gcloud**. Les **ADC** donnent des identifiants au **code** : Terraform, SDK Python.
+Ce sont **deux jeux d'identifiants séparés**, même s'ils appartiennent au même compte Google.
+
+**À quoi ça sert dans OpsPilot**
+- **Terraform** (étape 3) : le provider `google` cherche ses identifiants via les ADC. Sans elles,
+  `terraform plan` échoue avec `could not find default credentials`.
+- **Le code Python** (Sprint 1+) : `google.cloud.storage.Client()` trouve tout seul les identifiants, sans
+  aucun secret dans le code.
+
+**🔍 Anatomie de la commande**
+
+| Morceau | Sens |
+|---|---|
+| `gcloud` | la CLI Google Cloud |
+| `auth` | le groupe de commandes qui gère les **identifiants** |
+| `application-default` | la cible : les identifiants **par défaut des applications** (les ADC), et non ceux de gcloud |
+| `login` | l'action : se connecter, par un flux **OAuth 2.0** dans le navigateur |
+
+Les commandes vont **par paires** :
+
+| Pour gcloud lui-même | Pour le code (ADC) |
+|---|---|
+| `gcloud auth login` | `gcloud auth application-default login` |
+| `gcloud auth revoke` | `gcloud auth application-default revoke` |
+| `gcloud auth print-access-token` | `gcloud auth application-default print-access-token` |
+
+**Pourquoi « application-default » ?** Les bibliothèques Google appellent une fonction qui veut dire
+« donne-moi les identifiants par défaut » (`google.auth.default()` en Python). Le mot *default* signifie
+qu'**aucun identifiant n'est écrit dans le code** : l'application prend ce que l'environnement fournit.
+La commande sert à remplir cet emplacement par défaut **sur ton PC**.
+
+**Le flux OAuth, étape par étape**
+1. gcloud ouvre une page Google dans le navigateur.
+2. Tu choisis ton compte. Google affiche ce que l'application demande : le scope `cloud-platform`, c'est-à-dire
+   l'accès aux API Google Cloud **avec tes droits IAM**, ni plus ni moins.
+3. Tu acceptes. Google renvoie à gcloud un **refresh token**.
+4. gcloud l'écrit dans le fichier ADC. Ton mot de passe ne quitte jamais la page Google.
+
+**🔗 Le trajet**
+```
+gcloud auth application-default login
+   → ouvre le navigateur → tu te connectes et acceptes
+   → écrit %APPDATA%\gcloud\application_default_credentials.json
+        (contient un refresh token : un secret)
+Terraform / SDK Python
+   → lit ce fichier → l'échange contre un jeton d'accès d'environ 1 h → appelle les API GCP
+```
+
+**Le projet de quota** : avec des identifiants **utilisateur**, Google doit savoir à quel projet **imputer**
+les appels d'API (quotas, et facturation pour certaines API). La commande l'enregistre dans le fichier ADC,
+en principe à partir du projet gcloud courant. Sans projet de quota, certaines API répondent
+`SERVICE_DISABLED` ou affichent un avertissement « quota project ».
+
+**🖥️ Console** : rien à faire. C'est une opération purement locale.
+
+**⌨️ gcloud** (ouvre le navigateur : à lancer **soi-même** avec `!` dans Claude Code)
+```bash
+gcloud auth application-default login
+# si le projet de quota n'a pas été défini automatiquement :
+gcloud auth application-default set-quota-project <PROJECT_ID>
+```
+
+**✅ Vérification** (sans afficher le secret)
+```bash
+gcloud auth application-default print-access-token > /dev/null && echo "ADC OK"
+```
+Il ne faut **pas** afficher le contenu du fichier JSON : il contient le refresh token.
+
+⚠️ **Pièges**
+- **Cloud Shell ou terminal local ?** Il faut lancer la commande sur **la machine où tournera le code**,
+  donc le **PC local**. **Cloud Shell** (l'icône `>_` de la console) est une petite VM temporaire chez Google,
+  avec son propre disque et une identité déjà fournie. Des ADC créées là-bas restent sur cette VM : Terraform,
+  qui tourne sur le PC, ne les verrait jamais.
+- **Case de consentement non cochée** : la page Google affiche des **cases à cocher**, une par permission
+  (consentement granulaire). Si la case de l'accès Google Cloud (« voir, modifier, configurer et supprimer vos
+  données Google Cloud », scope `cloud-platform`) n'est pas cochée, la commande échoue avec
+  `cloud-platform scope is required but not consented`, et **aucun fichier n'est créé**. Il faut relancer la
+  commande et **cocher la case** avant de cliquer sur Continuer.
+- **Lire le journal en cas d'échec** : gcloud écrit chaque exécution dans
+  `%APPDATA%\gcloud\logs\<date>\<heure>.log`. C'est là qu'on trouve la vraie cause quand le terminal est peu clair.
+- **Confusion des deux logins** : « gcloud marche mais Terraform dit qu'il ne trouve pas d'identifiants ».
+  C'est presque toujours que les ADC n'ont pas été créées.
+- **Changement de compte** : `gcloud config set account` ne change **pas** les ADC. Il faut refaire
+  `application-default login`.
+- Le fichier est **hors du repo** (dans le profil Windows). Il ne doit jamais être copié dans le projet ni partagé.
+- Pour tout révoquer : `gcloud auth application-default revoke`.
+- **Plus tard** : Terraform pourra **emprunter l'identité** du service account *deployer* au lieu d'utiliser
+  ton compte propriétaire, qui a tous les droits. C'est le principe du **moindre privilège**, y compris en local.
+
+💰 **Coût** : gratuit.
+
+**🎯 À retenir pour un entretien** : « En local, le code utilise mes ADC ; sur Cloud Run, le service account
+attaché via le serveur de métadonnées ; en CI, la Workload Identity Federation. Le même code tourne partout,
+et aucune clé longue durée n'existe nulle part. »
+
+**Équivalences** : sur Azure, `az login` puis `DefaultAzureCredential`, qui réutilise la session Azure CLI.
+Sur AWS, `aws sso login` (ou `aws configure`), lu par la *default credential provider chain* (`~/.aws/`).
+
+---
+
 ## Glossaire
 
 | Terme | Définition |
@@ -373,6 +491,10 @@ utilisation** de l'API (création d'un dépôt). Juste après l'activation, il e
 | **Projet de quota** | Projet auquel sont imputés les quotas d'un appel d'API fait avec des identifiants utilisateur |
 | **STS** | *Security Token Service* : échange un jeton externe contre un jeton Google (brique de la WIF) |
 | **Service agent** | Service account géré par Google, créé à l'activation de certaines API |
+| **Cloud Shell** | Terminal dans le navigateur (icône `>_` de la console) : VM temporaire avec gcloud, Terraform et 5 Go de disque persistant, gratuite |
+| **Refresh token** | Secret de longue durée stocké dans le fichier ADC, échangé contre des jetons d'accès courts (environ 1 h) |
+| **Impersonation** | Emprunter temporairement l'identité d'un service account (API `iamcredentials`), sans clé |
+| **Moindre privilège** | N'accorder à une identité que les droits strictement nécessaires à sa tâche |
 
 ---
 
@@ -397,7 +519,10 @@ utilisation** de l'API (création d'un dépôt). Juste après l'activation, il e
 ```bash
 # --- Auth & config ---
 gcloud auth login
-gcloud auth application-default login
+gcloud auth application-default login                      # ADC pour le code / Terraform
+gcloud auth application-default set-quota-project <PROJECT_ID>
+gcloud auth application-default print-access-token > /dev/null && echo "ADC OK"
+gcloud auth application-default revoke                     # supprimer les ADC
 gcloud auth list                              # comptes connectés
 gcloud config list
 gcloud config set project <PROJECT_ID>
