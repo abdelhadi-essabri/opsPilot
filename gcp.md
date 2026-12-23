@@ -17,6 +17,8 @@
   - [2h. Créer les ADC locales](#2h-créer-les-adc-locales)
 - [3. Bootstrap Terraform](#3-bootstrap-terraform)
   - [3a. Le bucket du state Terraform](#3a-le-bucket-du-state-terraform)
+  - [3b. Premier code Terraform](#3b-premier-code-terraform--brancher-terraform-sur-le-bucket)
+- [Journal des commandes : qui a fait quoi](#journal-des-commandes--qui-a-fait-quoi)
 - [Glossaire](#glossaire)
 - [Équivalences GCP ↔ Azure ↔ AWS](#équivalences-gcp--azure--aws)
 - [Aide-mémoire des commandes](#aide-mémoire-des-commandes)
@@ -774,6 +776,385 @@ table DynamoDB).
 
 ---
 
+### 3b. Premier code Terraform : brancher Terraform sur le bucket
+
+**Objectif** : écrire la configuration minimale de `infra/terraform/envs/dev/`, puis lancer `terraform init`
+(Terraform télécharge le provider et se connecte au bucket) et `terraform plan` (résultat attendu : « No changes »).
+**Aucune ressource n'est créée** à cette étape. On pose seulement les fondations.
+
+#### Comment Terraform parle à GCP
+
+```
+  Tes fichiers .tf  ──►  Terraform (le moteur)  ──►  Provider google (un plugin)  ──►  API GCP
+  « ce que je veux »     compare code / state /      traduit chaque ressource          (Storage, IAM,
+                         réalité, calcule le plan    en appels d'API REST              Artifact Registry…)
+                                    │
+                                    └──► state dans gs://opspilot-dev-518111-tfstate (backend gcs)
+```
+
+- **Terraform** lui-même ne connaît aucun cloud. C'est un moteur générique qui compare et planifie.
+- Le **provider** est un **plugin**, téléchargé depuis le *Terraform Registry*. Il sait parler à une plateforme :
+  `hashicorp/google` pour GCP, `azurerm` pour Azure, `aws` pour AWS, mais aussi GitHub, Datadog… Il utilise les **ADC**
+  (étape 2h) pour s'authentifier.
+- Le **backend** dit **où** stocker le state.
+
+#### Le langage : HCL en 30 secondes
+
+Terraform s'écrit en **HCL** (*HashiCorp Configuration Language*), un langage **déclaratif** : on décrit le
+**résultat voulu**, pas les étapes pour y arriver.
+
+```hcl
+# un commentaire
+<TYPE_DE_BLOC> "<LABEL_1>" "<LABEL_2>" {
+  argument = valeur                 # chaîne "texte", nombre 3, booléen true, liste [..], map { cle = valeur }
+  autre    = var.region             # référence à une variable
+}
+```
+Exemple : `resource "google_storage_bucket" "images" { name = "..." }` correspond au type de bloc `resource`, au
+type de ressource `google_storage_bucket` et au nom local `images`. On y fait référence avec
+`google_storage_bucket.images`.
+
+#### Les fichiers, un rôle chacun
+
+Terraform lit **tous les `.tf` d'un dossier** comme un seul ensemble, sans ordre particulier. Le découpage en fichiers
+est une **convention** pour s'y retrouver.
+
+| Fichier | Rôle | Commité ? |
+|---|---|---|
+| `versions.tf` | versions exigées de Terraform et des providers | ✅ |
+| `backend.tf` | où stocker le state (bucket GCS) | ✅ |
+| `providers.tf` | configuration du provider google (projet, région, labels) | ✅ |
+| `variables.tf` | **déclaration** des variables (nom, type, description) | ✅ |
+| `terraform.tfvars` | **valeurs** des variables pour cet environnement | ✅ ici (rien de secret) |
+| `main.tf` | les ressources (à partir de 3c) | ✅ |
+| `outputs.tf` | valeurs affichées après `apply` (à partir de 3c) | ✅ |
+| `.terraform.lock.hcl` | versions **exactes** et empreintes des providers téléchargés (créé par `init`) | ✅ **obligatoire** |
+| `.terraform/` | cache local : binaire du provider, config du backend (créé par `init`) | ❌ jamais |
+| `*.tfstate` | state local | ❌ jamais (il est dans le bucket) |
+
+#### Les noms de fichiers sont-ils imposés ?
+
+**Pour les `.tf` : non, seule l'extension compte.** Terraform charge tous les fichiers `*.tf` (et `*.tf.json`) du
+dossier courant, **sans tenir compte de leur nom ni de leur ordre**, et les fusionne. On pourrait tout mettre
+dans un seul `toto.tf`, et le résultat serait identique. Deux limites :
+- les **sous-dossiers ne sont pas lus** : un sous-dossier est un autre « module » ;
+- un même élément ne peut pas être déclaré deux fois, même dans deux fichiers différents (sinon : erreur `Duplicate`).
+
+**Mais quelques noms ont un sens spécial :**
+
+| Nom | Effet |
+|---|---|
+| `terraform.tfvars` / `terraform.tfvars.json` | chargé **automatiquement** |
+| `*.auto.tfvars` | chargés **automatiquement** (par ordre alphabétique) |
+| tout autre `.tfvars` (par ex. `prod.tfvars`) | **ignoré**, sauf avec `-var-file=prod.tfvars` |
+| `override.tf`, `*_override.tf` | fusionnés **par-dessus** les autres fichiers pour remplacer des valeurs : à éviter, car ça rend le code difficile à lire |
+| `.terraform.lock.hcl` | nom fixe, créé et géré par `terraform init` |
+| `*.tftest.hcl` | fichiers de tests (`terraform test`) |
+
+**Les noms qu'on utilise sont une convention** (recommandée par le *style guide* de HashiCorp). Elle est
+précieuse en équipe : n'importe quel ingénieur Terraform sait où chercher les variables, le backend…
+- `main.tf`, `variables.tf`, `outputs.tf` : le trio de base de tout module ;
+- `versions.tf` (parfois `terraform.tf`), `providers.tf`, `backend.tf`, `locals.tf` ;
+- quand `main.tf` grossit, on découpe **par domaine** : `artifact_registry.tf`, `iam.tf`, `wif.tf`, `network.tf`.
+
+#### Fichier 1 : `versions.tf`
+
+```hcl
+terraform {
+  required_version = "~> 1.17"          # Terraform >= 1.17 et < 2.0
+
+  required_providers {
+    google = {
+      source  = "hashicorp/google"      # registry.terraform.io/hashicorp/google
+      version = "~> 8.12"               # >= 8.12 et < 9.0
+    }
+  }
+}
+```
+**Pourquoi fixer les versions ?** Une nouvelle **version majeure** (9.0) peut changer le comportement ou
+supprimer des arguments. Sans contrainte, un `init` sur une autre machine pourrait prendre une autre version, et
+le même code donnerait un résultat différent.
+
+**L'opérateur `~>`** (dit *pessimistic constraint*) autorise uniquement le **dernier chiffre indiqué** à augmenter :
+- `~> 8.12` accepte 8.12, 8.13, 8.40, mais pas 9.0 ;
+- `~> 8.12.0` accepte 8.12.1, 8.12.5, mais pas 8.13.
+
+#### Fichier 2 : `backend.tf`
+
+```hcl
+terraform {
+  backend "gcs" {
+    bucket = "opspilot-dev-518111-tfstate"
+    prefix = "envs/dev"                 # state stocké dans gs://.../envs/dev/default.tfstate
+  }
+}
+```
+⚠️ **Le bloc backend n'accepte pas de variables** (`var.xxx` interdit). Il est lu **avant** tout le reste, au
+moment de `init`, alors que les variables ne sont pas encore évaluées. On écrit donc les valeurs en dur. (Pour
+plusieurs environnements, on peut aussi utiliser `terraform init -backend-config=...`.)
+
+**Que veut dire `"gcs"` ?** Ce n'est **pas une variable**, c'est le **label** du bloc `backend` : il indique le
+**type de backend**. `gcs` = **G**oogle **C**loud **S**torage, le même service que le préfixe `gs://` des chemins
+de buckets. On lit donc `backend "gcs" { ... }` comme « stocke le state dans Cloud Storage, avec ces réglages ».
+
+Les types de backend sont **intégrés à Terraform**, contrairement aux providers qu'on télécharge. Les principaux :
+
+| Type | Stockage du state | Verrou |
+|---|---|---|
+| `local` (défaut, si aucun bloc backend) | fichier `terraform.tfstate` dans le dossier courant | fichier local |
+| **`gcs`** | bucket Google Cloud Storage | objet `.tflock` dans le bucket |
+| `s3` | bucket AWS S3 | `use_lockfile` (ou DynamoDB, ancien) |
+| `azurerm` | Blob container d'un Storage Account Azure | *lease* du blob |
+| `cloud` / `remote` | HCP Terraform (offre SaaS de HashiCorp) | géré par le service |
+| `pg`, `kubernetes`, `consul`, `http` | PostgreSQL, Secret Kubernetes, Consul, API HTTP | variable selon le type |
+
+Chaque type a **ses propres arguments**. Pour `gcs` : `bucket` (obligatoire), `prefix`, et en options avancées
+`impersonate_service_account` (agir en tant qu'un SA) ou `kms_encryption_key` (chiffrer le state avec sa propre clé).
+⚠️ L'argument `credentials` (chemin vers une clé JSON) existe, mais **on ne l'utilise pas** : on reste sur les ADC.
+
+Le **`prefix`** est le « dossier » du state dans le bucket. Il permet à plusieurs configurations de partager un
+bucket sans se marcher dessus.
+
+#### Fichier 3 : `variables.tf`
+
+```hcl
+variable "project_id" {
+  description = "GCP project ID hosting the dev environment."
+  type        = string
+}
+
+variable "region" {
+  description = "Default GCP region for regional resources."
+  type        = string
+  default     = "europe-west1"
+}
+
+variable "environment" {
+  description = "Environment name, used in labels and resource names."
+  type        = string
+  default     = "dev"
+}
+```
+Une variable **sans `default`** est **obligatoire** : Terraform la demande, ou la lit dans `terraform.tfvars`.
+Le `type` sert de **validation** : une erreur de saisie est détectée avant tout appel à GCP.
+
+#### Fichier 4 : `terraform.tfvars`
+
+```hcl
+project_id = "opspilot-dev-518111"
+```
+**Pourquoi séparer `variables.tf` et `terraform.tfvars` ?** C'est la même idée qu'en programmation, entre la
+**signature d'une fonction** et **l'appel** de cette fonction :
+
+```python
+def deploy(project_id: str, region: str = "europe-west1"): ...   # variables.tf : QUELS paramètres existent
+deploy(project_id="opspilot-dev-518111")                         # terraform.tfvars : AVEC QUELLES valeurs
+```
+
+| | `variables.tf` | `terraform.tfvars` |
+|---|---|---|
+| Contient | la **déclaration** : nom, type, description, défaut éventuel | les **valeurs** pour un environnement donné |
+| Change quand… | on ajoute un paramètre au code | on change d'environnement ou de projet |
+| Analogie | le **formulaire** vierge | le formulaire **rempli** |
+
+Ce que la séparation apporte :
+1. **Réutilisation** : le même code sert pour `dev` et pour `prod`, seules les valeurs changent. Plus tard, les
+   ressources iront dans `infra/terraform/modules/`, et `envs/dev` et `envs/prod` appelleront ces modules avec
+   leurs propres `.tfvars`.
+2. **Sécurité contre l'erreur de cible** : pas de `default` pour `project_id`. Si la valeur manque, Terraform la
+   **demande** au lieu d'agir en silence sur un projet par défaut, qui pourrait être le mauvais.
+3. **Gestion des secrets** : les valeurs sensibles ne vont ni dans le code ni dans un `.tfvars` commité. Elles
+   passent par une variable d'environnement `TF_VAR_<nom>` ou par un `*.auto.tfvars` ignoré par Git (déjà dans
+   le `.gitignore`).
+4. **Lisibilité** : un coup d'œil au `.tfvars` montre comment un environnement est configuré.
+
+**D'où viennent les valeurs ? (ordre de priorité, la dernière source gagne)**
+1. `default` dans `variables.tf` (utilisé seulement si aucune autre source ne donne de valeur) ;
+2. variables d'environnement `TF_VAR_project_id` ;
+3. `terraform.tfvars` (chargé automatiquement) ;
+4. `*.auto.tfvars` (chargés automatiquement, par ordre alphabétique) ;
+5. `-var-file=prod.tfvars` et `-var="project_id=..."` sur la ligne de commande.
+
+Si une variable obligatoire n'a de valeur nulle part, `plan` la **demande** de façon interactive.
+
+Terraform charge **automatiquement** `terraform.tfvars`. Ici rien n'est secret : un ID de projet n'est pas une
+information sensible. Un **secret** ne va **jamais** dans un `.tfvars` commité. Il passe par Secret Manager ou par
+une variable d'environnement `TF_VAR_<nom>`.
+
+#### Fichier 5 : `providers.tf`
+
+```hcl
+provider "google" {
+  project = var.project_id              # projet par défaut de chaque ressource
+  region  = var.region                  # région par défaut des ressources régionales
+
+  default_labels = {                    # labels ajoutés automatiquement à toutes les ressources qui les supportent
+    project     = "opspilot"
+    environment = var.environment
+    managed_by  = "terraform"
+  }
+}
+```
+**Les labels**, ce sont des étiquettes `clé = valeur` posées sur les ressources (l'équivalent des **tags**
+Azure et AWS). Ils servent à :
+- **filtrer la facture** par projet ou par environnement (rapport de facturation → regrouper par label) ;
+- savoir **qui gère** une ressource : `managed_by = terraform` veut dire « ne pas modifier à la main » ;
+- faire des recherches et de l'automatisation.
+
+Contraintes : minuscules, chiffres, `_` et `-` uniquement, 63 caractères maximum.
+
+On ne met **aucun identifiant** dans le provider : il utilise les **ADC** tout seul.
+
+#### `terraform init` : ce qui se passe
+
+```bash
+cd infra/terraform/envs/dev
+terraform init
+```
+
+**📍 Depuis quel dossier ?** Toujours **le dossier qui contient les `.tf`**, ici `infra/terraform/envs/dev`, et
+**pas la racine du repo**. Terraform ne travaille que sur le **dossier courant**, appelé le **module racine**
+(*root module*), et ne lit pas les sous-dossiers. Lancé à la racine du repo, où il n'y a aucun `.tf`, il répond
+`Terraform initialized in an empty directory!` et ne fait rien d'utile.
+
+Chaque dossier d'environnement est **indépendant** : `envs/dev` et plus tard `envs/prod` auront chacun leur
+`init`, leur `.terraform/`, leur lock file et leur state.
+
+Alternative sans changer de dossier : l'option `-chdir`, utile dans les scripts et en CI.
+```bash
+terraform -chdir=infra/terraform/envs/dev init      # depuis la racine du repo
+```
+1. **Lecture du backend** : connexion au bucket avec les ADC. Si l'accès échoue (bucket absent, droits
+   insuffisants, ADC manquantes), l'init s'arrête ici.
+2. **Téléchargement du provider** `hashicorp/google` 8.x dans `.terraform/providers/`, soit plusieurs dizaines de Mo.
+3. **Création de `.terraform.lock.hcl`**, qui fixe la version exacte choisie (par ex. 8.12.0) et ses **empreintes**
+   (*hashes*). Les prochains `init` reprendront **exactement** cette version, et vérifieront que le binaire n'a pas
+   été altéré.
+
+Résultat attendu : `Terraform has been successfully initialized!`
+
+**Ce qu'on observe après `init`** (constaté sur OpsPilot)
+- **Dans le bucket**, l'objet `envs/dev/default.tfstate` est **déjà créé** : le backend gcs initialise un state
+  vide pour le *workspace* `default`. Le nom vient du `prefix` (`envs/dev`) + `<workspace>.tfstate`.
+- **`.terraform/terraform.tfstate`** (en local) : ce n'est **pas** le state de l'infra. Il contient seulement la
+  **config du backend** (type `gcs`, bucket, prefix), mémorisée par `init`. C'est une raison de plus de ne jamais
+  committer `.terraform/`.
+- **`.terraform/providers/registry.terraform.io/hashicorp/google/8.12.0/windows_amd64/`** : le binaire du provider.
+- **`.terraform.lock.hcl`** contient `version = "8.12.0"`, `constraints = "~> 8.12"` et deux types d'empreintes :
+  - **`h1:`** : empreinte du provider **décompressé**, calculée localement, donc **uniquement pour Windows** ici ;
+  - **`zh:`** : empreintes des **archives zip** publiées par le Registry, **une par plateforme** (Linux, macOS,
+    Windows…).
+
+  Les `zh:` suffisent en général pour qu'un `init` sous Linux vérifie le téléchargement. Ajouter les `h1:` de
+  Linux avec `terraform providers lock` reste la pratique recommandée : la vérification est complète et le lock
+  file ne change plus quand la CI tourne.
+
+#### `terraform plan` : la première vérification
+
+```bash
+terraform plan
+```
+Résultat attendu : `No changes. Your infrastructure matches the configuration.` C'est normal, il n'y a encore
+aucune ressource. Ce `plan` prouve que **toute la chaîne fonctionne** : code valide, provider chargé, ADC
+acceptées, state lisible dans le bucket.
+
+#### Autres commandes utiles
+
+```bash
+terraform fmt              # reformate le code au style standard (indentation, alignement des =)
+terraform fmt -check       # vérifie sans modifier : utilisé par la CI
+terraform validate         # vérifie la syntaxe et la cohérence, sans appeler GCP
+terraform providers        # liste les providers requis
+```
+
+#### ✅ Vérification
+- `terraform init` affiche « successfully initialized ».
+- `terraform plan` affiche « No changes ».
+- `.terraform.lock.hcl` existe, et `.terraform/` n'apparaît **pas** dans `git status` (grâce au `.gitignore`).
+- Côté bucket : `gcloud storage ls -r gs://opspilot-dev-518111-tfstate` montre `envs/dev/default.tfstate`,
+  créé dès l'`init`.
+
+#### ⚠️ Pièges
+- **Lock file multi-plateforme** : sous Windows, `init` ne calcule l'empreinte `h1:` que pour `windows_amd64`. La
+  CI tourne sous **Linux** : selon les cas, elle échoue à la vérification ou modifie le lock file. Solution :
+  `terraform providers lock -platform=windows_amd64 -platform=linux_amd64`, puis commit du lock file.
+- **Modifier `backend.tf`** (bucket ou prefix) exige de relancer `terraform init`, avec `-migrate-state` pour
+  déplacer le state existant, ou `-reconfigure` pour repartir de zéro.
+- **`Error: storage: bucket doesn't exist`** ou **`403`** : faute de frappe dans le nom du bucket, ou ADC absentes
+  ou expirées. Il faut relancer `gcloud auth application-default login`.
+- **Ne jamais committer `.terraform/`** : il contient des binaires lourds et la config locale du backend.
+
+💰 **Coût** : nul. `init` et `plan` ne créent rien. Ils font seulement quelques lectures d'API et du bucket.
+
+**🎯 À retenir pour un entretien** : « Une configuration Terraform, c'est un moteur générique, des providers
+(plugins) dont je fixe les versions avec `~>` et un lock file commité, et un backend distant pour le state.
+`init` prépare le dossier, `plan` montre l'écart entre le code et la réalité, `apply` l'applique. Pas
+d'identifiants dans le code : le provider utilise les ADC en local et la WIF en CI. »
+
+**Équivalences** : c'est le même Terraform partout, seul le provider change (`azurerm`, `aws`). Les outils natifs
+équivalents sont **Bicep / ARM** sur Azure, **CloudFormation / CDK** sur AWS, et **Infrastructure Manager**
+(Terraform managé) sur GCP.
+
+---
+
+## Journal des commandes : qui a fait quoi
+
+Trace chronologique de **chaque action** du projet : qui l'a faite, où, pourquoi, et avec quel résultat.
+Ce journal permet de **rejouer le projet de mémoire** et de distinguer ce que tu as fait toi-même de ce que Claude
+a vérifié.
+
+**Légende**
+- **Qui** : 👤 **toi** (création ou modification de ressources, commandes interactives) ou 🤖 **Claude**
+  (vérifications en lecture seule, documentation, commits Git locaux).
+- **Où** : 🖥️ console GCP, ⌨️ PowerShell sur le PC, 💬 Claude Code (terminal Git Bash du PC), 📝 éditeur.
+- **Type** : ✏️ **écriture** (crée ou modifie quelque chose) ou 👁️ **lecture** (consulte seulement).
+
+### Sprint 0, étapes 1 à 2f (avant le 2026-12-22) : reconstitué
+
+> ⚠️ Ces étapes n'ont pas été journalisées au moment où elles ont été faites. Cette partie est reconstituée à partir
+> du carnet et de l'historique Git : le détail exact (console ou gcloud, qui a tapé quoi) n'a pas été noté.
+
+| Étape | Qui | Action | Pourquoi | Résultat |
+|---|---|---|---|---|
+| 1 | 🤖 | squelette du monorepo (uv, ruff, mypy, pytest, docs, ADR), commit `1a05254` | base du projet | ✅ |
+| 1 | 👤 | installation de gcloud et Terraform (`winget install ...`) | outillage local | ✅ |
+| 2a | 👤 | `gcloud auth login` (navigateur) | identifiants de l'outil gcloud | ✅ compte actif |
+| 2c | 👤 | création du projet `opspilot-dev-518111` et liaison au compte de facturation d'essai | conteneur isolé du projet | ✅ |
+| 2d | 👤 | budget `opspilot-dev-budget` de 20 €, seuils 25/50/90/100 % réel et 100 % prévisionnel | garde-fou financier avant toute ressource | ✅ |
+| 2e | 👤 | `gcloud config set run/region europe-west1` et `compute/region europe-west1` | région par défaut locale | ✅ |
+| 2f | 🤖 | `gcloud config list`, `projects describe`, `billing projects describe`, `billing budgets list` | vérifier le projet, la facturation et le budget | ✅ |
+| — | 🤖 | carnet `gcp.md`, commit `edd37c8` | support de révision | ✅ |
+
+### Sprint 0, à partir du 2026-12-22 : journal détaillé
+
+| # | Date | Étape | Qui | Où | Type | Commande / action | Pourquoi | Résultat |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 12-22 | 2g | 🤖 | 💬 | 👁️ | `gcloud config get-value project` + `gcloud services list --enabled --filter=...` | voir quelles API du socle sont actives | projet `opspilot-dev-518111`, aucune des 5 API active |
+| 2 | 12-22 | 2g | 👤 | 🖥️/⌨️ | ✏️ | activation de `cloudresourcemanager`, `iam`, `iamcredentials`, `sts`, `artifactregistry` | ouvrir les API dont Terraform, la WIF et la CI auront besoin | ✅ |
+| 3 | 12-22 | 2g | 🤖 | 💬 | 👁️ | `gcloud services list --enabled --filter="config.name=(...)"` | vérifier l'activation | ✅ 5 API actives. Filtre corrigé (`:` partiel → `=` exact) |
+| 4 | 12-22 | 2g | 🤖 | 💬 | ✏️ | `git commit` → `92166ef` | sauvegarder la fiche 2g | ✅ |
+| 5 | 12-22 | 2h | 🤖 | 💬 | 👁️ | `gcloud auth list` + présence de `%APPDATA%\gcloud\application_default_credentials.json` | savoir si les ADC existent | gcloud connecté, ADC absentes |
+| 6 | 12-22 | 2h | 👤 | ⌨️ | ✏️ | `gcloud auth application-default login` | créer les ADC pour Terraform et le SDK | ❌ `PSSecurityException` : scripts `.ps1` bloqués par l'Execution Policy |
+| 7 | 12-22 | 2h | 👤 | ⌨️ | ✏️ | `gcloud.cmd auth application-default login` (2 essais) | contourner le blocage avec le lanceur `.cmd` | ❌ `cloud-platform scope is required but not consented` : case non cochée |
+| 8 | 12-22 | 2h | 🤖 | 💬 | 👁️ | lecture de `%APPDATA%\gcloud\logs\2026.12.22\*.log` | trouver la vraie cause de l'échec | cause identifiée : consentement granulaire |
+| 9 | 12-22 | 2h | 👤 | ⌨️ | ✏️ | `gcloud.cmd auth application-default login`, case Google Cloud cochée | créer les ADC | ✅ fichier ADC créé |
+| 10 | 12-22 | 2h | 🤖 | 💬 | 👁️ | `gcloud auth application-default print-access-token > /dev/null` + lecture des champs `type` et `quota_project_id` | vérifier les ADC sans afficher le secret | ✅ `authorized_user`, projet de quota `opspilot-dev-518111` |
+| 11 | 12-22 | 2h | 🤖 | 💬 | ✏️ | `git commit` → `4a72b13` | sauvegarder la fiche 2h | ✅ |
+| 12 | 12-22 | 3a | 🤖 | 💬 | 👁️ | `gcloud storage buckets list` | vérifier que le bucket n'existe pas encore | aucun bucket |
+| 13 | 12-22 | 3a | 👤 | 🖥️ | ✏️ | Cloud Storage → Créer : `opspilot-dev-518111-tfstate`, `europe-west1`, Standard, PAP, UBLA, versioning, sans HNS | stocker le state Terraform | ✅ |
+| 14 | 12-22 | 3a | 🤖 | 💬 | 👁️ | `gcloud storage buckets describe gs://opspilot-dev-518111-tfstate --format=yaml(...)` | vérifier chaque option | ⚠️ 2 règles de cycle de vie ajoutées par la console, qui suppriment toutes les anciennes versions |
+| 15 | 12-22 | 3a | 👤 | 🖥️ | ✏️ | bucket → Cycle de vie : 2 règles supprimées, ajout de « Supprimer l'objet si 10 versions plus récentes » | garder les 10 dernières versions du state | ✅ |
+| 16 | 12-22 | 3a | 🤖 | 💬 | 👁️ | `gcloud storage buckets describe ... --format=yaml(versioning_enabled,soft_delete_policy,lifecycle_config)` | revérifier | ✅ `numNewerVersions: 10` |
+| 17 | 12-22 | 3a | 🤖 | 💬 | ✏️ | `git commit` → `e566ea5` | sauvegarder la fiche 3a et la correction du coût dans `sprint-0.md` | ✅ |
+| 18 | 12-22 | 3b | 🤖 | 💬 | 👁️ | `curl` sur l'API du Terraform Registry | connaître la dernière version du provider google | 8.12.0 |
+| 19 | 12-22 | 3b | 👤 | 📝 | ✏️ | écriture de `versions.tf`, `backend.tf`, `variables.tf`, `terraform.tfvars`, `providers.tf` | configuration minimale de `envs/dev` | ✅ |
+| 20 | 12-22 | 3b | 🤖 | 💬 | 👁️ | relecture + `terraform fmt -check -diff` | vérifier le contenu et le style | ✅ conforme (fins de ligne CRLF normalisées par `.gitattributes`) |
+| 21 | 12-23 | 3b | 👤 | ⌨️ | ✏️ | `terraform init` (dans `infra/terraform/envs/dev`) | brancher le backend gcs, télécharger le provider, créer le lock file | ✅ provider 8.12.0, `envs/dev/default.tfstate` créé dans le bucket |
+| 22 | 12-23 | 3b | 🤖 | 💬 | 👁️ | lecture de `.terraform.lock.hcl` et `.terraform/terraform.tfstate`, `gcloud storage ls -r gs://...`, `terraform validate`, `git status` | vérifier le résultat de l'init | ✅ config valide, `.terraform/` ignoré par Git |
+| 23 | 12-23 | 3b | 👤 | ⌨️ | 👁️ | `terraform plan` | prouver que toute la chaîne fonctionne | ✅ `No changes. Your infrastructure matches the configuration.` |
+
+---
+
 ## Glossaire
 
 | Terme | Définition |
@@ -796,6 +1177,7 @@ table DynamoDB).
 | **Impersonation** | Emprunter temporairement l'identité d'un service account (API `iamcredentials`), sans clé |
 | **State Terraform** | Fichier JSON où Terraform note les ressources qu'il gère et leurs IDs : sa « mémoire » |
 | **Backend** | Endroit où Terraform stocke son state (`local`, `gcs`, `s3`, `azurerm`…) |
+| **GCS** | *Google Cloud Storage* ; nom du backend Terraform (`backend "gcs"`) et préfixe des chemins `gs://` |
 | **Lock (verrou)** | Empêche deux `terraform apply` simultanés sur le même state |
 | **Bucket** | Conteneur d'objets (fichiers) dans Cloud Storage, au nom unique au monde |
 | **UBLA** | *Uniform bucket-level access* : droits gérés uniquement par IAM au niveau du bucket, sans ACL |
@@ -803,6 +1185,13 @@ table DynamoDB).
 | **Object versioning** | Conserve les anciennes versions d'un objet à chaque écrasement ou suppression |
 | **Soft delete** | Rétention des objets supprimés pendant une durée donnée (7 jours par défaut) |
 | **HNS** | *Hierarchical namespace* : bucket avec de vrais dossiers (renommage atomique), pour data lakes et IA ; incompatible avec le versioning |
+| **Provider** | Plugin Terraform qui traduit les ressources en appels d'API d'une plateforme (`hashicorp/google`) |
+| **Module racine** | *Root module* : le dossier où l'on lance Terraform ; ses `.tf` forment la configuration |
+| **HCL** | *HashiCorp Configuration Language* : langage déclaratif de Terraform |
+| **Déclaratif** | On décrit le résultat voulu, l'outil calcule les étapes (opposé : impératif, un script d'étapes) |
+| **Lock file** | `.terraform.lock.hcl` : versions exactes et empreintes des providers, à committer |
+| **`~>`** | Contrainte de version « pessimiste » : seul le dernier chiffre indiqué peut augmenter |
+| **Label** | Étiquette `clé = valeur` sur une ressource GCP (facturation, tri) ; « tag » sur Azure et AWS |
 | **Lifecycle (cycle de vie)** | Règles automatiques de GCS (supprimer, changer de classe) selon l'âge, le nombre de versions… |
 | **Classe de stockage** | Standard, Nearline, Coldline, Archive : moins cher à stocker, plus cher à lire |
 | **Moindre privilège** | N'accorder à une identité que les droits strictement nécessaires à sa tâche |
@@ -824,6 +1213,9 @@ table DynamoDB).
 | Stockage fichier (NFS/SMB) | Filestore | Azure Files | EFS (NFS), FSx (SMB…) |
 | Stockage bloc | Persistent Disk / Hyperdisk | Managed Disks | EBS |
 | Backend Terraform distant | `gcs` | `azurerm` | `s3` |
+| Provider Terraform | `hashicorp/google` | `hashicorp/azurerm` | `hashicorp/aws` |
+| IaC native | Infrastructure Manager (Terraform managé) | Bicep / ARM | CloudFormation / CDK |
+| Étiquettes de ressources | Labels | Tags | Tags |
 | Blocage de l'accès public | Public access prevention | `allowBlobPublicAccess = false` | S3 Block Public Access |
 
 *(Ce tableau sera complété à chaque nouveau service.)*
@@ -865,4 +1257,12 @@ gcloud storage buckets update gs://<NOM> --versioning         # activer le versi
 gcloud storage buckets describe gs://<NOM>                    # configuration
 gcloud storage ls gs://<NOM>                                  # objets
 gcloud storage ls --all-versions gs://<NOM>/**                # objets + anciennes versions
+
+# --- Terraform ---
+terraform init                    # prépare le dossier : backend + téléchargement des providers + lock file
+terraform fmt [-check]            # formater (ou vérifier le format)
+terraform validate                # vérifier la syntaxe, sans appel à GCP
+terraform plan                    # afficher l'écart code / réalité
+terraform apply                   # appliquer (après confirmation "yes")
+terraform providers lock -platform=windows_amd64 -platform=linux_amd64   # lock file multi-OS
 ```
