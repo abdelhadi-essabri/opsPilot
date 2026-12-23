@@ -20,6 +20,8 @@
   - [3b. Premier code Terraform](#3b-premier-code-terraform--brancher-terraform-sur-le-bucket)
   - [3c. Artifact Registry](#3c-artifact-registry--lentrepôt-des-images-et-des-paquets)
   - [3c-bis. Recréer les dépôts avec Terraform](#3c-bis-recréer-les-dépôts-avec-terraform)
+  - [3d. Le service account deployer](#3d-le-service-account-deployer)
+  - [3d-bis. Le deployer en Terraform](#3d-bis-le-deployer-en-terraform)
 - [Journal des commandes : qui a fait quoi](#journal-des-commandes--qui-a-fait-quoi)
 - [Glossaire](#glossaire)
 - [Équivalences GCP ↔ Azure ↔ AWS](#équivalences-gcp--azure--aws)
@@ -1539,9 +1541,467 @@ Dans le bucket, `envs/dev/default.tfstate` a une **nouvelle version** (le versio
 
 💰 **Coût** : dépôts vides, donc 0 €.
 
-**🎯 À retenir pour un entretien** : « Je lis toujours la ligne de résumé du plan et je cherche les destroy et
+**🎯 À retenir pour un entretien (plan / apply)** : « Je lis toujours la ligne de résumé du plan et je cherche les destroy et
 les remplacements avant d'appliquer. En CI, on applique le plan enregistré. Les options importantes (scan,
 dry run) sont écrites explicitement, plutôt que laissées aux valeurs par défaut. »
+
+---
+
+### 3d. Le service account *deployer*
+
+**Démarche** : comme pour 3c, d'abord **à la main dans la console**, puis inspection, suppression, et enfin
+**Terraform** (3d-bis).
+
+#### IAM en 4 notions
+
+IAM répond à une seule question : **QUI** peut faire **QUOI** sur **QUELLE ressource** ?
+
+```
+  QUI (principal)              QUOI (rôle = paquet de permissions)        OÙ (ressource)
+  user:toi@gmail.com     ──►   roles/owner                          ──►   projet opspilot-dev-518111
+  serviceAccount:deployer ──►  roles/artifactregistry.writer        ──►   dépôt opspilot-docker uniquement
+        └──────────────── une « liaison » (binding) dans la politique IAM de la ressource ─────────────┘
+```
+
+1. **Principal** : une identité. Un **utilisateur** (`user:`), un **groupe** (`group:`), un **service account**
+   (`serviceAccount:`), ou une identité externe fédérée (`principalSet:`, pour la WIF en 3e).
+2. **Permission** : une action précise, par ex. `artifactregistry.repositories.uploadArtifacts`. On ne les donne
+   jamais une par une.
+3. **Rôle** : un **paquet de permissions**.
+   - **De base** (*basic*) : `Owner`, `Editor`, `Viewer`. **Beaucoup trop larges** : `Editor` peut modifier presque
+     tout le projet. À éviter pour une application ou la CI.
+   - **Prédéfinis** (*predefined*), gérés par Google et taillés par service : `roles/artifactregistry.writer`,
+     `roles/run.developer`… C'est **le bon choix** dans la grande majorité des cas.
+   - **Personnalisés** (*custom*) : une liste de permissions choisie à la main, quand aucun rôle prédéfini ne convient.
+4. **Politique IAM** (*IAM policy*) : la liste des liaisons « principal + rôle » **attachée à une ressource**.
+
+**L'héritage** : une politique posée sur un **projet** s'applique à **toutes** ses ressources. Posée sur **une
+ressource** (un dépôt, un bucket), elle ne vaut **que** pour celle-ci.
+
+```
+Organisation ─► Dossier ─► Projet ─► Ressource (dépôt, bucket…)
+   les droits descendent ────────────────────────►  (jamais l'inverse)
+```
+
+#### Qu'est-ce qu'un service account ?
+
+Un **compte pour un programme**, pas pour une personne. La CI, un service Cloud Run ou un script l'utilisent pour
+appeler les API GCP.
+
+| | Compte utilisateur (toi) | Service account |
+|---|---|---|
+| Pour | une personne | un programme (CI, Cloud Run, job) |
+| Connexion | navigateur, mot de passe, 2FA | **pas de mot de passe** : jetons courts obtenus par *impersonation*, WIF ou le serveur de métadonnées |
+| Adresse | `toi@gmail.com` | `opspilot-deployer@opspilot-dev-518111.iam.gserviceaccount.com` |
+| Droits ici | `Owner` (tout) | le **strict nécessaire** |
+
+**Un service account est à la fois une identité ET une ressource :**
+- **identité** : on lui **donne** des rôles (« le deployer peut écrire dans le dépôt ») ;
+- **ressource** : on contrôle **qui peut l'utiliser**. Par exemple `roles/iam.workloadIdentityUser` permettra à la
+  CI GitHub, via la WIF, de « devenir » le deployer (étape 3e). D'autres rôles du même type : `roles/iam.serviceAccountUser`
+  (attacher le SA à un service Cloud Run) et `roles/iam.serviceAccountTokenCreator` (créer des jetons pour lui).
+
+#### 🚚 Le *deployer*, concrètement, dans OpsPilot
+
+**Le deployer est l'identité du pipeline CI/CD**, c'est-à-dire de GitHub Actions quand il agit sur GCP. Le mot
+« deployer » est une **convention de nommage** (on voit aussi `ci`, `github-actions`, `cicd`). Il désigne celui qui
+**livre** le code dans GCP, pas celui qui l'**exécute**.
+
+```
+Tu fais un merge sur main
+        │
+        ▼
+GitHub Actions ──(jeton OIDC)──► WIF ──► devient « opspilot-deployer » (jeton ~1 h)
+        │
+        ├─ Sprint 0 : prouve qu'il sait s'authentifier (critère de fin du sprint)
+        ├─ Sprint 1+ : docker push des images     ──► opspilot-docker
+        │              publie opspilot-common      ──► opspilot-python
+        ├─ plus tard : déploie la nouvelle image   ──► Cloud Run
+        └─ plus tard : terraform apply             ──► l'infra (state dans le bucket)
+```
+
+**Deployer ≠ identité d'exécution.** Le deployer **installe** le service *ingestion* sur Cloud Run, mais le service
+**tourne** ensuite avec **son propre** SA (`opspilot-ingestion`). C'est comme un livreur qui installe une machine dans
+un bureau : il repart ensuite, et la machine fonctionne avec son propre badge.
+
+**Ses droits grandiront avec les besoins réels, sprint après sprint :**
+
+| Quand | Besoin | Rôle à ajouter |
+|---|---|---|
+| **Sprint 0 (maintenant)** | pousser des images, publier un paquet | `artifactregistry.writer` **sur les 2 dépôts** |
+| Déploiement Cloud Run | créer de nouvelles révisions | `roles/run.developer`, + `roles/iam.serviceAccountUser` **sur le SA d'exécution** de chaque service (pour avoir le droit de le lui attacher) |
+| `terraform apply` en CI | lire et écrire le state, gérer l'infra | `storage.objectUser` sur le **bucket du state**, + les rôles des ressources gérées |
+
+⚠️ Le dernier cas est le plus sensible : un `apply` en CI exige des droits larges. Une pratique courante consiste à
+**séparer** un SA *planner* en lecture seule (le `plan` des pull requests) d'un SA *applier* (l'`apply` sur `main`, protégé
+par une validation). On tranchera au moment venu.
+
+#### 🪪 Pourquoi créer un service account ? L'analogie du badge
+
+Imagine un immeuble de bureaux :
+- les **portes** sont les **ressources** (un bucket, un dépôt) ;
+- chaque porte a une **liste d'accès** : sa **politique IAM** (« badge X peut entrer ») ;
+- chaque personne a un **badge personnel** : ton compte Google ;
+- un **robot de livraison** (la CI, un service Cloud Run) n'est personne. Pour l'inscrire sur une liste d'accès, il
+  lui faut **son propre badge** : c'est le **service account**.
+
+**On ne donne pas son badge personnel au robot.** Sans SA, la CI devrait utiliser **ton** compte : il faudrait
+stocker tes identifiants dans GitHub, et la CI serait **Owner de tout** le projet. Avec un SA, le robot a son badge
+à lui, qui n'ouvre **que** les portes prévues.
+
+**Les droits ne se définissent pas à la création de la ressource.** Créer un bucket ne demande pas « qui pourra y
+écrire ? ». Les options d'accès à la création (accès uniforme, blocage de l'accès public) définissent **comment**
+les droits fonctionnent, pas **qui** les a. Au départ, seuls ceux qui ont déjà un rôle au niveau du **projet** y ont
+accès, par héritage (toi, en `Owner`). On ajoute ensuite des liaisons dans l'onglet **Autorisations** de la
+ressource, ou au niveau du projet.
+
+**La règle pour savoir si un SA est nécessaire :**
+
+| Qui doit accéder ? | Que fait-on ? | SA nécessaire ? |
+|---|---|---|
+| **Une personne** (toi, un collègue) | on donne le rôle à son compte (`user:`) ou à un groupe (`group:`) | ❌ non |
+| **Un programme** (CI, Cloud Run, script planifié) | on crée un SA, puis on donne le rôle au SA (`serviceAccount:`) | ✅ oui |
+
+**Exemple OpsPilot (Sprint 1)** : le service *ingestion* doit écrire des fichiers dans un bucket de données.
+1. On crée le bucket `opspilot-dev-518111-raw` : la **porte**.
+2. On crée le SA `opspilot-ingestion` : le **badge** du service.
+3. Dans **Autorisations** du bucket, on ajoute `opspilot-ingestion` avec le rôle **Créateur des objets de l'espace
+   de stockage** (`roles/storage.objectCreator`) : l'inscription sur la liste d'accès.
+4. On **attache** le SA au service Cloud Run : le robot porte son badge.
+
+Ainsi, *ingestion* peut **déposer** des fichiers dans **ce** bucket, sans pouvoir les supprimer et sans toucher au
+bucket du state.
+
+#### 🧩 Résumé : les 3 pièces d'une autorisation
+
+Chaque service GCP a **une fonction** (Artifact Registry stocke des artefacts). Pour qu'un **appelant** (la CI) y fasse
+une action (pousser une image), le service **vérifie une autorisation**. Elle se compose de **trois pièces** :
+
+| Pièce | Question | Dans notre cas | Badge |
+|---|---|---|---|
+| **Identité** (principal) | **qui** appelle ? | le SA `opspilot-deployer` | le badge |
+| **Rôle** | **quoi** a-t-il le droit de faire ? | `roles/artifactregistry.writer` | les portes qu'il ouvre |
+| **Liaison** sur la ressource | **où** ? | dans la politique IAM du dépôt `opspilot-docker` | l'inscription sur la liste d'accès de la porte |
+
+⚠️ **Le SA seul n'autorise rien.** Un SA tout juste créé ne peut **rien faire** : c'est un badge vierge. L'autorisation,
+c'est la **liaison** « ce SA + ce rôle, sur cette ressource ».
+
+**Deux vérifications successives à chaque appel d'API :**
+1. **Authentification** (*authentication*, *AuthN*) : « **qui es-tu ?** ». L'appelant présente un jeton prouvant qu'il
+   est `opspilot-deployer` (obtenu via la WIF en 3e).
+2. **Autorisation** (*authorization*, *AuthZ*) : « **as-tu le droit ?** ». Le service consulte la politique IAM de la
+   ressource (et celles héritées du projet) : y a-t-il une liaison qui donne cette permission à cette identité ?
+   Sinon : `403 PERMISSION_DENIED`.
+
+```
+CI ──« je suis opspilot-deployer » + jeton──► Artifact Registry
+                                              1. AuthN : jeton valide ?                    ✅
+                                              2. AuthZ : politique du dépôt opspilot-docker :
+                                                 deployer → artifactregistry.writer ?      ✅ → image acceptée
+```
+
+Les identités ne sont pas toutes des SA : pour une **personne**, la même mécanique s'applique avec `user:` à la place
+de `serviceAccount:`.
+
+#### Combien de service accounts ? Un par **identité**, pas par projet
+
+La bonne question n'est pas « combien de projets ? », mais « **combien d'acteurs différents, avec des besoins
+différents ?** ». Un SA par **charge de travail** (*workload*) :
+
+| SA (prévu) | Qui l'utilise | Ses droits |
+|---|---|---|
+| `opspilot-deployer` | la CI GitHub | écrire dans les dépôts (puis déployer) |
+| `opspilot-ingestion` (Sprint 1+) | le service Cloud Run *ingestion* | écrire dans le bucket de données, BigQuery |
+| `opspilot-ml` (plus tard) | le service *ml* | lire BigQuery, appeler Vertex AI |
+| `opspilot-agent` (plus tard) | le service *agent* | Firestore, Vertex AI (Gemini) |
+
+**Pourquoi pas un seul SA pour tout ?** Il cumulerait tous les droits : une faille dans *agent* donnerait alors accès
+à l'écriture des données d'*ingestion*, et les logs ne diraient plus **quel** service a fait **quoi**.
+
+**Et entre projets ?** En général, un deployer **par environnement** : celui de `dev` ne doit rien pouvoir faire en
+`prod`. (Variante en grande entreprise : un SA de CI central dans un projet « cicd », qui reçoit des rôles dans chaque
+projet.)
+
+#### Pourquoi ne pas donner les droits « directement » ?
+
+**1. Les droits SONT posés sur les ressources.** Une politique IAM est toujours **attachée à une ressource** (ici, à
+chaque dépôt). Mais une liaison a deux côtés : la ressource (**où**) et un principal (**qui**). Le service account
+n'est pas une alternative à la ressource : il est **le « qui »**.
+
+**2. Peut-on se passer du SA et donner les droits directement à GitHub ?** **Oui, c'est possible**, et Google le
+recommande même quand c'est supporté. Avec la WIF, on peut accorder un rôle directement à l'identité fédérée du repo :
+```
+principalSet://iam.googleapis.com/projects/<NUMÉRO>/locations/global/workloadIdentityPools/<POOL>/attribute.repository/<owner>/<repo>
+```
+C'est ce qu'on appelle l'**accès direct aux ressources** (*direct resource access*), par opposition à
+l'**impersonation d'un SA**.
+
+| | Accès direct (rôles donnés au `principalSet` GitHub) | Impersonation d'un SA (notre choix) |
+|---|---|---|
+| Pièces | pool + provider WIF | pool + provider WIF + **SA** + `workloadIdentityUser` |
+| Logs d'audit | identité fédérée longue et peu lisible | `opspilot-deployer@...`, clair |
+| Compatibilité | quelques services et outils ne supportent pas les identités fédérées | **tout** accepte un SA |
+| Révocation, réutilisation | droits éparpillés sur chaque ressource, pour chaque source | **un seul point** : retirer `workloadIdentityUser`. Une autre source (GitLab, un job) peut utiliser le même SA |
+| Usage en entreprise | plus récent | modèle **le plus répandu** |
+
+**Notre choix : le SA *deployer*.** Il est lisible dans les logs, compatible partout et standard en entreprise.
+L'accès direct est une option moderne, bonne à connaître et à mentionner en entretien.
+
+**3. Pour ce qui tourne DANS GCP** (Cloud Run, Cloud Functions, VM), un SA est **obligatoire** : c'est l'identité
+attachée au service, qu'il récupère via le serveur de métadonnées.
+
+#### Le moindre privilège appliqué au deployer
+
+**Que doit faire la CI au Sprint 0 ?** Pousser des **images Docker** et publier le **paquet Python**. Rien d'autre :
+le Sprint 0 ne déploie pas encore sur Cloud Run, et la CI ne fait que `terraform fmt` et `validate`, sans accès à GCP.
+
+| Rôle | Où | Pourquoi |
+|---|---|---|
+| `roles/artifactregistry.writer` (*Rédacteur Artifact Registry*) | **dépôt `opspilot-docker` uniquement** | pousser et tirer les images |
+| `roles/artifactregistry.writer` | **dépôt `opspilot-python` uniquement** | publier `opspilot-common` |
+
+**Pourquoi au niveau du dépôt, et pas du projet ?** Avec le rôle sur le **projet**, le deployer pourrait écrire
+dans **tous** les dépôts présents et futurs. Sur le **dépôt**, il ne peut écrire que là où c'est prévu. Si la CI était
+compromise, les dégâts resteraient limités à ces deux dépôts.
+
+**Les rôles s'ajouteront au fil des sprints**, quand un besoin réel apparaîtra (déployer sur Cloud Run, lire le state
+pour un `plan` en CI…). On n'accorde **jamais** un droit « au cas où ».
+
+#### Jamais de clé JSON
+
+L'onglet **Clés** d'un service account permet de télécharger une **clé JSON**. C'est un mot de passe permanent,
+valable jusqu'à sa suppression manuelle. C'est la **cause n°1 des fuites** sur GCP : une clé oubliée dans un repo, un
+log ou un poste. **On n'en crée aucune.** La CI obtiendra des jetons valables environ 1 h par la **WIF** (3e).
+En entreprise, une *Organization Policy* (`iam.disableServiceAccountKeyCreation`) interdit souvent d'en créer.
+
+#### 🖥️ Console : créer le service account
+
+☰ → **IAM et administration** → **Comptes de service** → **Créer un compte de service**
+1. **Nom du compte de service** : `OpsPilot deployer`
+2. **ID du compte de service** : `opspilot-deployer` (rempli automatiquement, à vérifier). L'adresse devient
+   `opspilot-deployer@opspilot-dev-518111.iam.gserviceaccount.com`.
+3. **Description** : `Identity used by the GitHub Actions CI to publish artifacts (dev).`
+4. **Créer et continuer**
+5. **Autoriser ce compte de service à accéder au projet** (rôles **au niveau du projet**) : **ne rien ajouter**.
+   C'est le moindre privilège : les rôles seront donnés sur les dépôts.
+6. **Accorder aux utilisateurs l'accès à ce compte de service** : **ne rien ajouter**.
+7. **OK**
+
+**Puis donner le rôle sur chaque dépôt** :
+☰ → **Artifact Registry** → **Dépôts** → cocher `opspilot-docker` → panneau **Autorisations** (bouton
+**Afficher le panneau d'informations** si besoin) → **Ajouter un compte principal**
+- **Nouveaux comptes principaux** : `opspilot-deployer@opspilot-dev-518111.iam.gserviceaccount.com`
+- **Rôle** : **Artifact Registry** → **Rédacteur Artifact Registry** (*Artifact Registry Writer*)
+- **Enregistrer**
+
+Recommencer pour `opspilot-python`.
+
+> ℹ️ Les dépôts sont gérés par Terraform, mais leurs **autorisations** n'en font pas partie : la ressource
+> `google_artifact_registry_repository` ne décrit pas l'IAM. Ce changement manuel ne crée donc **pas** de dérive
+> sur les dépôts. On le retirera de toute façon avant de tout recréer avec Terraform.
+
+#### ⌨️ gcloud (équivalent, pour référence)
+
+```bash
+gcloud iam service-accounts create opspilot-deployer \
+  --display-name="OpsPilot deployer" \
+  --description="Identity used by the GitHub Actions CI to publish artifacts (dev)."
+
+gcloud artifacts repositories add-iam-policy-binding opspilot-docker --location=europe-west1 \
+  --member="serviceAccount:opspilot-deployer@opspilot-dev-518111.iam.gserviceaccount.com" \
+  --role="roles/artifactregistry.writer"
+# idem pour opspilot-python
+```
+
+#### ✅ Vérification
+```bash
+gcloud iam service-accounts describe opspilot-deployer@opspilot-dev-518111.iam.gserviceaccount.com
+gcloud iam service-accounts keys list --iam-account=opspilot-deployer@opspilot-dev-518111.iam.gserviceaccount.com --managed-by=user
+gcloud artifacts repositories get-iam-policy opspilot-docker --location=europe-west1
+gcloud projects get-iam-policy opspilot-dev-518111 --flatten="bindings[].members" --filter="bindings.members~opspilot-deployer"
+```
+Résultat attendu : le SA existe, **aucune clé gérée par l'utilisateur**, le rôle `artifactregistry.writer` sur
+**chaque dépôt**, et **aucun** rôle au niveau du projet.
+
+**Ce que la vérification a montré** (création console du 2026-12-23)
+- `describe` → `email`, `displayName`, `description` et un **`uniqueId`** numérique : l'identifiant interne qui
+  rend ce SA unique, même si on en recrée un du même nom.
+- `keys list --managed-by=user` → `Listed 0 items` : **aucune clé**. (Google gère en interne ses propres clés
+  système, invisibles avec ce filtre, et elles ne sont jamais téléchargeables.)
+- `gcloud iam service-accounts get-iam-policy` → seulement `etag: ACAB`, c'est-à-dire une **politique vide** :
+  personne n'a encore reçu de rôle **SUR** le SA. C'est la face « ressource » du SA, qu'on remplira en 3e (WIF).
+- `artifacts repositories get-iam-policy` → sur **chaque** dépôt, une liaison
+  `roles/artifactregistry.writer` → `serviceAccount:opspilot-deployer@...`.
+- IAM du projet → **aucun** rôle pour le deployer.
+
+**Dans la console**, l'onglet **Autorisations** du dépôt montre la liaison. La page **IAM** du projet **ne la montre
+pas**, puisqu'elle est posée sur le dépôt et non sur le projet. Pour une vue d'ensemble, on utilise l'outil
+**Policy Analyzer** (IAM → Analyseur de stratégies).
+
+#### 🗑️ Supprimer (avant Terraform) : dans le bon ordre
+
+1. **Retirer les liaisons** sur les deux dépôts : onglet **Autorisations** → supprimer le compte principal.
+2. **Puis supprimer le service account** : Comptes de service → `opspilot-deployer` → **Supprimer**.
+
+⚠️ **Pourquoi cet ordre ?** Un service account a un **identifiant unique interne** (`uniqueId`). Si on le supprime en
+laissant ses liaisons, elles deviennent `deleted:serviceAccount:opspilot-deployer@...?uid=1234…`. Un nouveau SA
+**du même nom** sera une **autre identité** : il n'hérite **pas** de ces droits, et les liaisons orphelines
+encombrent les politiques. Un SA supprimé reste **restaurable pendant 30 jours** (`gcloud iam service-accounts undelete`).
+
+#### ⚠️ Pièges
+- **Donner `Editor` à la CI « pour que ça marche »** : c'est l'erreur la plus courante, et la plus dangereuse.
+- **Créer une clé JSON** « juste pour tester » : elle finit toujours par traîner quelque part.
+- **Confondre les deux faces du SA** : *donner un rôle au SA* (ce qu'il peut faire) et *donner un rôle SUR le SA*
+  (qui peut l'utiliser) sont deux choses différentes, sur deux pages différentes de la console.
+- **Délai de propagation** : une modification IAM peut prendre **de quelques secondes à quelques minutes** pour
+  s'appliquer partout.
+- **Limite** : 100 service accounts par projet par défaut.
+
+💰 **Coût** : gratuit (service accounts, rôles et politiques IAM).
+
+**🎯 À retenir pour un entretien** : « La CI a son propre service account, sans clé, avec des rôles prédéfinis
+donnés au niveau de la ressource plutôt que du projet, ajoutés seulement quand un besoin réel apparaît. Jamais
+Owner ni Editor pour une machine. »
+
+**Équivalences** : sur Azure, une **Managed Identity** (ou un **Service Principal**) avec des **role assignments**
+à un *scope* (Subscription → Resource Group → ressource). Sur AWS, un **IAM Role** avec des **policies**.
+
+#### 🔁 Le service account vu depuis AWS
+
+**L'équivalent d'un service account sur AWS est un IAM Role**, et surtout **pas un IAM User**.
+
+| GCP | AWS | Commentaire |
+|---|---|---|
+| **Service account** | **IAM Role** | une identité **sans mot de passe**, que l'on « endosse » pour obtenir des jetons temporaires |
+| Clé JSON de SA (à éviter) | **IAM User + access keys** (à éviter) | identifiants permanents, cause classique de fuites |
+| Qui peut utiliser le SA (`workloadIdentityUser`, `serviceAccountTokenCreator`) | **trust policy** du rôle (*qui peut faire `sts:AssumeRole`*) | la face « ressource » du SA = la politique de confiance du rôle |
+| **Rôle** GCP (paquet de permissions), par ex. `roles/artifactregistry.writer` | **Policy** (document JSON de permissions), par ex. `AmazonEC2ContainerRegistryPowerUser` | ⚠️ **piège de vocabulaire** : un *rôle* AWS est une **identité**, un *rôle* GCP est un **paquet de permissions** |
+| Rôle **prédéfini** | **AWS managed policy** | maintenu par le fournisseur |
+| Rôle **personnalisé** | **customer managed policy** | écrit soi-même |
+| Politique IAM **sur la ressource** (dépôt, bucket) | **resource-based policy** (bucket policy S3, repository policy ECR) | |
+| SA **attaché** à Cloud Run | **execution / task role** d'une Lambda ou d'une tâche ECS | l'identité du service qui tourne |
+| Serveur de métadonnées | Instance Metadata Service (IMDS) / endpoint de credentials ECS | fournit les jetons au service |
+| WIF (pool + provider OIDC + STS) | **IAM OIDC identity provider** + `sts:AssumeRoleWithWebIdentity` | même principe : jeton GitHub échangé contre des identifiants temporaires |
+
+**La grande différence de philosophie : où sont écrits les droits ?**
+- **GCP** : les droits sont surtout écrits **sur la ressource** (« sur ce dépôt, le deployer est rédacteur »). Pour
+  savoir tout ce qu'un SA peut faire, il faut chercher dans toutes les politiques (d'où *Policy Analyzer*).
+- **AWS** : les droits sont surtout écrits **sur l'identité** (une policy attachée au rôle : « ce rôle peut faire
+  `ecr:PutImage` sur tel dépôt »). Les *resource-based policies* existent, mais en complément.
+
+**Le deployer OpsPilot traduit en AWS**
+```
+IAM Role "opspilot-deployer"
+ ├── trust policy       : le provider OIDC token.actions.githubusercontent.com peut l'endosser,
+ │                        seulement si sub = "repo:<owner>/<repo>:*"               (≈ WIF + workloadIdentityUser)
+ └── permissions policy : ecr:PutImage, ecr:InitiateLayerUpload… sur arn:aws:ecr:…:repository/opspilot-docker
+                                                                                  (≈ artifactregistry.writer sur le dépôt)
+```
+
+**Côté Azure** (pour compléter) : une **User-assigned Managed Identity** (ou un Service Principal) avec une
+**federated credential** GitHub, et un **role assignment** `AcrPush` au *scope* du registre ACR.
+
+---
+
+### 3d-bis. Le deployer en Terraform
+
+#### ⚠️ Les 3 façons d'écrire l'IAM dans Terraform
+
+Pour chaque ressource qui a une politique IAM, le provider google propose **trois variantes**. C'est **un des pièges
+les plus dangereux** de Terraform sur GCP.
+
+| Ressource | Ce qu'elle gère | Ce qu'elle fait aux droits **non déclarés** | Risque |
+|---|---|---|---|
+| `..._iam_policy` | **toute** la politique de la ressource | **supprimés** | 🔴 peut retirer des droits ajoutés par d'autres, y compris ceux de Google (service agents). Sur un **projet**, peut retirer ton propre accès `Owner` |
+| `..._iam_binding` | **tous les membres d'un rôle** donné | membres de **ce rôle** non déclarés → **supprimés** | 🟠 écrase les membres ajoutés ailleurs pour ce rôle |
+| `..._iam_member` | **une seule** liaison (un rôle + un membre) | **ignorés** | 🟢 n'ajoute ou ne retire que ce qu'elle déclare |
+
+- *Authoritative* (« fait autorité ») = Terraform impose **la liste complète** : c'est le cas de `_policy` et `_binding`.
+- *Non-authoritative* = Terraform gère **sa ligne**, sans toucher aux autres : c'est le cas de `_member`.
+
+**Règle : utiliser `_iam_member` par défaut.** Ne **jamais mélanger** `_policy` ou `_binding` avec `_member` sur la
+même ressource et le même rôle : ils se corrigeraient mutuellement à chaque `apply`.
+
+#### Fichier `iam.tf`
+
+```hcl
+# Identity used by the GitHub Actions CI (through Workload Identity Federation, step 3e).
+resource "google_service_account" "deployer" {
+  account_id   = "opspilot-deployer"
+  display_name = "OpsPilot deployer"
+  description  = "Identity used by the GitHub Actions CI to publish artifacts (${var.environment})."
+}
+
+# Least privilege: write access on each repository only, no project-level role.
+resource "google_artifact_registry_repository_iam_member" "deployer_docker_writer" {
+  location   = google_artifact_registry_repository.docker.location
+  repository = google_artifact_registry_repository.docker.name
+  role       = "roles/artifactregistry.writer"
+  member     = google_service_account.deployer.member
+}
+
+resource "google_artifact_registry_repository_iam_member" "deployer_python_writer" {
+  location   = google_artifact_registry_repository.python.location
+  repository = google_artifact_registry_repository.python.name
+  role       = "roles/artifactregistry.writer"
+  member     = google_service_account.deployer.member
+}
+```
+
+**Les points à comprendre**
+- **`account_id`** : la partie avant le `@` de l'e-mail. L'adresse complète est **calculée** :
+  `google_service_account.deployer.email`.
+- **`.member`** : attribut calculé qui vaut directement `serviceAccount:opspilot-deployer@...`. Pas besoin d'écrire
+  `"serviceAccount:${google_service_account.deployer.email}"`, même si les deux formes fonctionnent.
+- **Les références créent l'ordre** : la liaison référence `google_service_account.deployer.member` et
+  `google_artifact_registry_repository.docker.name`. Terraform en déduit qu'il doit **d'abord** créer le SA (et les
+  dépôts), **puis** les liaisons. C'est une **dépendance implicite**. On ne précise jamais l'ordre à la main, sauf cas
+  rare (`depends_on`).
+- **Pas de libellés** : un service account **ne supporte pas** les libellés. `default_labels` ne s'y applique pas,
+  et ce n'est pas une erreur.
+- **Deux blocs presque identiques** : plus tard, on pourra les factoriser avec **`for_each`** (une boucle sur une liste
+  de dépôts). Pour l'instant, la version explicite est plus lisible.
+
+#### Ajout dans `outputs.tf`
+
+```hcl
+output "deployer_service_account_email" {
+  description = "Email of the CI deployer service account (used by the WIF setup and the GitHub workflow)."
+  value       = google_service_account.deployer.email
+}
+```
+
+#### Plan attendu
+
+`Plan: 3 to add, 0 to change, 0 to destroy.` : le SA, puis les 2 liaisons. Les 2 dépôts existants ne doivent
+**pas** apparaître (aucun `~`). Si c'était le cas, ce serait une **dérive**.
+
+**Observé sur OpsPilot** : l'output `deployer_service_account_email` affiche **déjà** sa valeur dans le plan
+(`opspilot-deployer@opspilot-dev-518111.iam.gserviceaccount.com`), et non `(known after apply)`. C'est parce que
+l'e-mail d'un SA est **prévisible** : `<account_id>@<project_id>.iam.gserviceaccount.com`. Le provider le calcule
+avant la création. À l'inverse, le `unique_id` reste `(known after apply)`, car seul Google l'attribue.
+
+#### ✅ Vérification après apply
+```bash
+terraform state list                       # 2 dépôts + 1 SA + 2 liaisons
+terraform output deployer_service_account_email
+gcloud artifacts repositories get-iam-policy opspilot-docker --location=europe-west1
+gcloud iam service-accounts keys list --iam-account=<EMAIL> --managed-by=user   # toujours 0 clé
+```
+
+#### ⚠️ Pièges
+- **`_iam_policy` sur le projet** : le moyen le plus rapide de se retirer son propre accès. À ne jamais utiliser sans
+  avoir mesuré les conséquences.
+- **Délai de propagation** : juste après la création d'un SA, une liaison peut échouer avec « service account does
+  not exist ». Le provider réessaie automatiquement. Si l'erreur persiste, relancer `apply`.
+- **Recréer un SA** (par ex. changement d'`account_id`, qui force un remplacement `-/+`) donne un **nouveau
+  `unique_id`**. Terraform recrée aussi les liaisons qui le référencent : c'est l'avantage des références.
+
+💰 **Coût** : gratuit.
+
+**🎯 À retenir pour un entretien** : « Pour l'IAM en Terraform, j'utilise `_iam_member`, non authoritative, par défaut.
+`_iam_binding` et `_iam_policy` imposent la liste complète et peuvent retirer des droits gérés ailleurs, voire son
+propre accès. Je ne les mélange jamais sur la même ressource. »
 
 ---
 
@@ -1615,6 +2075,19 @@ a vérifié.
 | 36 | 12-23 | 3c-bis | 👤 | ⌨️ | ✏️ | `terraform apply` → `yes` | **premier apply** : créer les 2 dépôts par Terraform | ✅ `2 added, 0 changed, 0 destroyed` |
 | 37 | 12-23 | 3c-bis | 🤖 | 💬 | 👁️ | `terraform state list`, `terraform output`, `terraform plan -detailed-exitcode -lock=false` | vérifier le state, les outputs et l'absence de dérive | ✅ 2 ressources, 2 URI, plan sans changement (code 0) |
 | 38 | 12-23 | 3c-bis | 🤖 | 💬 | 👁️ | `gcloud artifacts repositories describe` (×2) + `gcloud storage ls --all-versions -l gs://.../envs/dev/` | vérifier côté GCP et l'historique du state | ✅ options exactes, `managed_by: terraform` ; 2 versions du state (181 o → 6 492 o) et 4 verrous historisés |
+| 39 | 12-23 | 3c-bis | 🤖 | 💬 | ✏️ | `git commit` → `87909c8` (`artifact_registry.tf`, `outputs.tf`, carnet) | sauvegarder l'étape 3c | ✅ |
+| 40 | 12-23 | 3d | 🤖 | 💬 | 👁️ | `gcloud iam service-accounts list` + `gcloud projects get-iam-policy` | état initial avant le deployer | aucun SA (pas de SA Compute par défaut, car l'API Compute est inactive) ; IAM projet : toi en `Owner` + service agent AR |
+| 41 | 12-23 | 3d | 👤 | 🖥️ | ✏️ | IAM et administration → Comptes de service → Créer : `opspilot-deployer` (« OpsPilot deployer »), aucun rôle projet, aucun accès utilisateur | créer l'identité de la CI | ✅ |
+| 42 | 12-23 | 3d | 👤 | 🖥️ | ✏️ | Artifact Registry → `opspilot-docker` puis `opspilot-python` → Autorisations → Ajouter un compte principal : deployer en **Rédacteur Artifact Registry** | donner le droit d'écrire, dépôt par dépôt | ✅ |
+| 43 | 12-23 | 3d | 🤖 | 💬 | 👁️ | `gcloud iam service-accounts describe` / `keys list --managed-by=user` / `get-iam-policy` + `artifacts repositories get-iam-policy` (×2) + IAM projet filtré | vérifier les 3 pièces et l'absence de clé et de rôle projet | ✅ SA présent, 0 clé, politique du SA vide (`etag: ACAB`), `writer` sur les 2 dépôts, 0 rôle projet |
+| 44 | 12-23 | 3d | 👤 | 🖥️ | ✏️ | Autorisations des 2 dépôts → suppression du deployer ; **puis** Comptes de service → `opspilot-deployer` → Supprimer | repartir de zéro avant Terraform, sans liaison orpheline | ✅ |
+| 45 | 12-23 | 3d | 🤖 | 💬 | 👁️ | `gcloud iam service-accounts list` + `get-iam-policy` des 2 dépôts + IAM projet | vérifier la suppression | ✅ 0 SA, politiques des dépôts vides, aucune entrée `deleted:` |
+| 46 | 12-23 | 3d-bis | 🤖 | 💬 | 👁️ | `terraform providers schema -json` (`google_service_account`, `..._repository_iam_member`) | arguments exacts du provider | ✅ attribut `member` calculé ; variantes `_iam_policy` / `_iam_binding` / `_iam_member` |
+| 47 | 12-23 | 3d-bis | 👤 | 📝 | ✏️ | écriture de `iam.tf` (SA + 2 `_iam_member`) + output `deployer_service_account_email` | décrire le deployer en code | ✅ |
+| 48 | 12-23 | 3d-bis | 👤 | ⌨️ | 👁️ | `terraform plan` | voir ce qui sera créé | ✅ `3 to add, 0 to change, 0 to destroy` ; e-mail du SA déjà connu dans le plan |
+| 49 | 12-23 | 3d-bis | 🤖 | 💬 | 👁️ | `terraform fmt -check -diff` + `terraform validate` + relecture | relire le code | ✅ formaté, valide, conforme |
+| 50 | 12-23 | 3d-bis | 👤 | ⌨️ | ✏️ | `terraform apply` → `yes` | créer le deployer et ses 2 liaisons par Terraform | ✅ `3 added` |
+| 51 | 12-23 | 3d-bis | 🤖 | 💬 | 👁️ | `terraform state list` / `output` / `plan -detailed-exitcode -lock=false` + `gcloud iam service-accounts describe` / `keys list` + `get-iam-policy` des 2 dépôts + IAM projet | vérifier | ✅ 5 ressources dans le state, aucune dérive, 0 clé, `writer` sur les 2 dépôts, 0 rôle projet. **Nouveau `uniqueId`** (`1173…` contre `1152…` pour le SA créé à la main) : même nom, autre identité |
 
 ---
 
@@ -1669,6 +2142,19 @@ a vérifié.
 | **Import (Terraform)** | Faire adopter par Terraform une ressource créée hors de Terraform, sans la recréer |
 | **Lifecycle (cycle de vie)** | Règles automatiques de GCS (supprimer, changer de classe) selon l'âge, le nombre de versions… |
 | **Classe de stockage** | Standard, Nearline, Coldline, Archive : moins cher à stocker, plus cher à lire |
+| **Principal** | Identité à qui on donne des droits : `user:`, `group:`, `serviceAccount:`, `principalSet:` (fédérée) |
+| **Rôle IAM** | Paquet de permissions : de base (Owner/Editor/Viewer), prédéfini (par service) ou personnalisé |
+| **Politique IAM** | Liste des liaisons « principal + rôle » attachée à une ressource ; héritée vers le bas |
+| **Binding (liaison)** | Une entrée de politique IAM : un rôle accordé à un ou plusieurs principaux |
+| **Authoritative** | Ressource IAM Terraform qui impose la liste complète (`_iam_policy`, `_iam_binding`) et supprime le reste |
+| **Non-authoritative** | Ressource IAM Terraform qui ne gère que sa propre liaison (`_iam_member`) |
+| **Dépendance implicite** | Ordre de création déduit par Terraform des références entre ressources |
+| **`for_each`** | Boucle Terraform : une ressource par élément d'une liste ou d'une map |
+| **AuthN / AuthZ** | Authentification (« qui es-tu ? », via un jeton) puis autorisation (« as-tu le droit ? », via la politique IAM) |
+| **Workload** | Charge de travail (un service, un job, la CI) : on lui donne en général son propre SA |
+| **Accès direct (WIF)** | Rôles donnés directement à une identité fédérée (`principalSet://...`), sans passer par un SA |
+| **uniqueId** | Identifiant interne d'un SA : un SA recréé avec le même nom est une autre identité |
+| **Clé de SA** | Fichier JSON = mot de passe permanent d'un service account. À ne jamais créer |
 | **Moindre privilège** | N'accorder à une identité que les droits strictement nécessaires à sa tâche |
 
 ---
@@ -1682,6 +2168,11 @@ a vérifié.
 | Budget | Budgets & alerts | Cost Management budgets | AWS Budgets |
 | CLI | gcloud | az | aws |
 | Identité applicative | Service account | Managed Identity / Service Principal | IAM Role |
+| Attribution de droits | IAM policy binding (projet ou ressource) | Role assignment (scope) | IAM policy attachée au rôle |
+| Rôles larges à éviter | Owner / Editor | Owner / Contributor | AdministratorAccess / PowerUserAccess |
+| Qui peut utiliser l'identité | rôles sur le SA (`workloadIdentityUser`…) | federated credential / RBAC sur l'identité | trust policy du rôle |
+| Paquet de permissions | rôle (prédéfini / personnalisé) | role definition (built-in / custom) | policy (AWS managed / customer managed) |
+| Fédération OIDC (CI sans clé) | Workload Identity Federation | Federated identity credential | IAM OIDC provider + `AssumeRoleWithWebIdentity` |
 | Identifiants par défaut | ADC | DefaultAzureCredential | Default credential provider chain |
 | Activer un service | `gcloud services enable` | `az provider register` | — (actif d'office) |
 | Stockage objet | Cloud Storage (bucket) | Blob Storage (Storage Account + container) | S3 (bucket) |
