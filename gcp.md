@@ -22,6 +22,7 @@
   - [3c-bis. Recréer les dépôts avec Terraform](#3c-bis-recréer-les-dépôts-avec-terraform)
   - [3d. Le service account deployer](#3d-le-service-account-deployer)
   - [3d-bis. Le deployer en Terraform](#3d-bis-le-deployer-en-terraform)
+  - [Checklist de sécurité avant publication GitHub](#-avant-de-publier-un-repo-dinfra-sur-github--checklist-de-sécurité)
 - [Journal des commandes : qui a fait quoi](#journal-des-commandes--qui-a-fait-quoi)
 - [Glossaire](#glossaire)
 - [Équivalences GCP ↔ Azure ↔ AWS](#équivalences-gcp--azure--aws)
@@ -2005,6 +2006,33 @@ propre accès. Je ne les mélange jamais sur la même ressource. »
 
 ---
 
+### 🔐 Avant de publier un repo d'infra sur GitHub : checklist de sécurité
+
+À faire **avant le premier `git push`**, car tout ce qui est poussé dans un repo public est copié et indexé, même
+si on le supprime ensuite. Les robots scannent GitHub en continu à la recherche de clés.
+
+| Vérification | Commande | Attendu sur OpsPilot |
+|---|---|---|
+| Fichiers suivis par Git | `git ls-files` | ni `*.tfstate`, ni `.terraform/`, ni `*.json` de clé, ni `.env` |
+| Noms de fichiers sensibles dans **tout l'historique** | `git log --all --name-only --format="" \| sort -u \| grep -Ei "tfstate\|credentials\|\.pem\|\.key\|\.env\|secret"` | rien (`terraform.tfvars` est volontaire : il ne contient que l'ID du projet) |
+| Secrets dans le **contenu** de chaque commit | `git grep -I -E "private_key\|refresh_token\|client_secret\|BEGIN .*PRIVATE\|AIza..." $(git rev-list --all)` | rien |
+| Fichiers ignorés | `git status --ignored` | `.terraform/`, `.venv/`, `projet.md` (document privé) bien ignorés |
+
+**Ce qui est public mais n'est pas un secret** : l'ID du projet (`opspilot-dev-518111`), le nom du bucket et l'e-mail
+du deployer. Les connaître ne donne **aucun accès** : tout est protégé par l'IAM, sans clé existante. On évite
+quand même d'y ajouter le **numéro de projet**, l'ID du **compte de facturation** ou des `uniqueId`, qui n'apportent rien
+au lecteur.
+
+**Les métadonnées des commits** : chaque commit contient le nom et l'**e-mail de l'auteur**, visibles publiquement.
+GitHub propose une adresse **noreply** (`<id>+<login>@users.noreply.github.com`) pour ne pas exposer son e-mail
+personnel. La changer pour les commits **déjà faits** oblige à réécrire l'historique, ce qui reste faisable tant que
+rien n'est publié.
+
+**Si un secret a été poussé** : le **révoquer immédiatement** (supprimer la clé côté GCP). Le retirer de l'historique
+ne suffit pas, car il a pu être copié entre-temps.
+
+---
+
 ## Journal des commandes : qui a fait quoi
 
 Trace chronologique de **chaque action** du projet : qui l'a faite, où, pourquoi, et avec quel résultat.
@@ -2088,6 +2116,14 @@ a vérifié.
 | 49 | 12-23 | 3d-bis | 🤖 | 💬 | 👁️ | `terraform fmt -check -diff` + `terraform validate` + relecture | relire le code | ✅ formaté, valide, conforme |
 | 50 | 12-23 | 3d-bis | 👤 | ⌨️ | ✏️ | `terraform apply` → `yes` | créer le deployer et ses 2 liaisons par Terraform | ✅ `3 added` |
 | 51 | 12-23 | 3d-bis | 🤖 | 💬 | 👁️ | `terraform state list` / `output` / `plan -detailed-exitcode -lock=false` + `gcloud iam service-accounts describe` / `keys list` + `get-iam-policy` des 2 dépôts + IAM projet | vérifier | ✅ 5 ressources dans le state, aucune dérive, 0 clé, `writer` sur les 2 dépôts, 0 rôle projet. **Nouveau `uniqueId`** (`1173…` contre `1152…` pour le SA créé à la main) : même nom, autre identité |
+| 52 | 12-23 | 3d-bis | 🤖 | 💬 | ✏️ | `git commit` → `61300f3` (`iam.tf`, `outputs.tf`, carnet) | sauvegarder l'étape 3d | ✅ |
+| 53 | 12-23 | GitHub | 🤖 | 💬 | 👁️ | `git remote -v` | savoir si le repo est relié à GitHub | aucun remote |
+| 54 | 12-23 | GitHub | 👤 | — | — | **décision** : créer le repo GitHub maintenant (option 1) | nécessaire pour la WIF (3e) et la CI (4) | ✅ |
+| 55 | 12-23 | GitHub | 🤖 | 💬 | 👁️ | `git ls-files`, noms sensibles dans `git log --all`, `git grep` de motifs de secrets sur **tous** les commits, `git status --ignored` | revue de sécurité avant publication | ✅ aucun secret, aucun state, aucune clé ; `projet.md` ignoré ; seule mention d'e-mail : l'exemple générique `toi@gmail.com` |
+| 56 | 12-23 | GitHub | 🤖 | 💬 | 👁️ | `gh --version` | savoir si la CLI GitHub est disponible | non installée → création du repo par le site github.com |
+| 57 | 12-23 | GitHub | 👤 | — | — | **décisions** : repo **public** (portfolio, CI gratuite) ; e-mail des commits remplacé par l'adresse **noreply** GitHub avant le premier push | ne pas exposer l'e-mail personnel | ✅ |
+| 58 | 12-23 | pause | 🤖 | 💬 | 👁️ | `gcloud services list --enabled` + `gcloud storage du -s gs://...tfstate` + taille des dépôts AR | vérifier qu'aucune ressource ne coûte pendant la pause | ✅ aucune API de calcul (ni Compute, ni Cloud Run) ; bucket 11 Ko ; dépôts vides. Rien à désactiver |
+| 59 | 12-23 | pause | 🤖 | 💬 | ✏️ | `git commit` du carnet (checklist de sécurité, journal 52-59) | sauvegarder avant la pause | ✅ (hash : voir `git log`) |
 
 ---
 
