@@ -18,6 +18,8 @@
 - [3. Bootstrap Terraform](#3-bootstrap-terraform)
   - [3a. Le bucket du state Terraform](#3a-le-bucket-du-state-terraform)
   - [3b. Premier code Terraform](#3b-premier-code-terraform--brancher-terraform-sur-le-bucket)
+  - [3c. Artifact Registry](#3c-artifact-registry--lentrepôt-des-images-et-des-paquets)
+  - [3c-bis. Recréer les dépôts avec Terraform](#3c-bis-recréer-les-dépôts-avec-terraform)
 - [Journal des commandes : qui a fait quoi](#journal-des-commandes--qui-a-fait-quoi)
 - [Glossaire](#glossaire)
 - [Équivalences GCP ↔ Azure ↔ AWS](#équivalences-gcp--azure--aws)
@@ -1003,6 +1005,20 @@ Azure et AWS). Ils servent à :
 
 Contraintes : minuscules, chiffres, `_` et `-` uniquement, 63 caractères maximum.
 
+**Vocabulaire de la console en français** : *label* = **Libellé**. Dans un formulaire : section **Libellés** →
+**Ajouter un libellé** → champs **Clé** et **Valeur**.
+
+⚠️ **Libellé ≠ tag sur GCP** (alors que sur Azure et AWS, « tag » désigne la même chose qu'un label) :
+
+| | **Libellé** (*label*) | **Tag** (*Resource Manager tag*) |
+|---|---|---|
+| Sert à | **organiser** : facturation, filtres, recherche | **gouverner** : conditions IAM, Organization Policies, règles de pare-feu |
+| Défini | librement, sur chaque ressource (`clé = valeur`) | d'abord au niveau de l'**organisation** ou du projet (clés et valeurs autorisées), puis attaché aux ressources |
+| Droits | ceux de la ressource | rôles dédiés (`tagAdmin`, `tagUser`) |
+| Dans OpsPilot | ✅ utilisés partout (`default_labels`) | ❌ inutiles (pas d'organisation) |
+
+Pour la **facture**, ce sont les **libellés** qui comptent.
+
 On ne met **aucun identifiant** dans le provider : il utilise les **ADC** tout seul.
 
 #### `terraform init` : ce qui se passe
@@ -1097,6 +1113,438 @@ d'identifiants dans le code : le provider utilise les ADC en local et la WIF en 
 
 ---
 
+### 3c. Artifact Registry : l'entrepôt des images et des paquets
+
+**Démarche choisie** (principe *ClickOps → IaC* de la [section 0](#0-méthode-de-travail)) :
+1. **créer les dépôts dans la console**, pour voir chaque option et savoir le refaire sans Terraform ;
+2. **inspecter** avec gcloud ;
+3. **supprimer** ces dépôts ;
+4. **les recréer avec Terraform** (étape 3c-bis), avec exactement les mêmes options.
+
+> 💡 Alternative en entreprise : au lieu de supprimer puis recréer, on peut **importer** une ressource existante
+> dans Terraform (bloc `import { ... }`, puis `plan` et `apply`). C'est utile quand la ressource contient déjà des
+> données ou est en production. Ici les dépôts sont vides : supprimer et recréer est plus simple et plus formateur.
+
+#### Qu'est-ce qu'Artifact Registry ?
+
+Un **registre d'artefacts** : un entrepôt privé où l'on stocke ce que la CI **fabrique**, pour que les
+environnements d'exécution le **récupèrent**.
+
+```
+  GitHub Actions (CI)                         Artifact Registry                        Cloud Run
+  docker build  ──── docker push ────►  europe-west1-docker.pkg.dev/            ◄──── tire l'image
+                                        opspilot-dev-518111/opspilot-docker/          au déploiement
+                                        ingestion:3f2a9c1   (tag = SHA du commit)
+```
+
+- **Artefact** = un produit de build : **image Docker**, paquet **Python** (wheel), npm, Maven, Go…
+- **Dépôt** (*repository*) = un conteneur d'artefacts d'**un seul format**, dans **une région**.
+- Successeur de **Container Registry** (`gcr.io`), arrêté : on utilise uniquement Artifact Registry.
+
+**Dans OpsPilot**
+| Dépôt | Format | Contenu |
+|---|---|---|
+| `opspilot-docker` | Docker | images des services `ingestion`, `ml`, `agent`, déployées sur Cloud Run |
+| `opspilot-python` | Python | paquet interne `opspilot-common`, partagé entre les services |
+
+**Image Docker ou paquet Python : qui contient quoi ?**
+
+| | Dépôt Docker | Dépôt Python |
+|---|---|---|
+| Contient | des **images** : un service **complet et prêt à tourner** (Linux minimal + Python + dépendances + code) | des **paquets** (*wheels* `.whl`) : une **bibliothèque** à installer avec `pip` ou `uv` |
+| Consommé par | **Cloud Run**, qui **exécute** l'image | un **build** (un Dockerfile, un poste de dev), qui **installe** le paquet |
+| Analogie | un plat cuisiné, prêt à servir | un ingrédient, utilisé pour cuisiner |
+| Exemple OpsPilot | `opspilot-docker/ingestion:3f2a9c1` | `opspilot-common==0.1.0` |
+
+Ce ne sont **pas des scripts** qu'on stocke dans le dépôt Python, mais des **bibliothèques versionnées**,
+installables comme n'importe quel paquet PyPI (`pip install opspilot-common --index-url ...`).
+
+```
+libs/common ──(CI: uv build)──► opspilot-common-0.1.0.whl ──push──► dépôt Python
+                                                                         │ pip install
+services/ingestion ──(CI: docker build)── Dockerfile ◄──────────────────┘
+                     └──push──► dépôt Docker ──► Cloud Run exécute l'image
+```
+
+**Honnêtement : le dépôt Python est-il indispensable ici ?** Non. Dans notre **monorepo**, les services peuvent
+inclure `libs/common` **directement depuis les sources** (workspace uv), sans passer par un dépôt. Un dépôt de
+paquets devient indispensable quand :
+- **d'autres repos ou équipes** doivent installer la bibliothèque ;
+- on veut publier des **versions figées** (0.1.0, 0.2.0) et les faire évoluer indépendamment des services ;
+- on veut un **cache ou proxy de PyPI** (mode *Distant*) pour contrôler les dépendances externes. C'est un sujet de
+  sécurité de la *supply chain*.
+
+Dans OpsPilot, il sert surtout à **démontrer la publication d'un paquet interne par la CI**, ce qui est une
+compétence courante en entreprise. Son coût est nul tant qu'il reste petit.
+
+**Anatomie d'une adresse d'image**
+```
+europe-west1-docker.pkg.dev / opspilot-dev-518111 / opspilot-docker / ingestion : 3f2a9c1
+└── région + format ──────┘   └── projet ───────┘   └── dépôt ────┘   └ image ┘   └ tag ┘
+```
+
+#### Les options d'un dépôt, une par une
+
+| Option | Choix | Pourquoi |
+|---|---|---|
+| **Nom** | `opspilot-docker` / `opspilot-python` | minuscules, chiffres, tirets. Unique **dans le projet et la région** (pas au monde, contrairement aux buckets) |
+| **Format** | Docker / Python | un dépôt = un format, définitif |
+| **Mode** | **Standard** | *Standard* : on y pousse ses propres artefacts. *Distant* (*remote*) : **cache** d'un registre public (Docker Hub, PyPI). *Virtuel* : **façade unique** devant plusieurs dépôts. |
+| **Type d'emplacement** | **Région** `europe-west1` | même région que Cloud Run, donc tirage rapide et **sans frais de transfert**. Définitif. |
+| **Description** | une phrase | lisibilité |
+| **Libellés** | `project=opspilot`, `environment=dev`, `managed_by=console` | filtrer la facture. `managed_by=console` signale que la ressource est créée à la main (Terraform mettra `terraform`) |
+| **Tags immuables** (Docker) | **activé** | un tag ne peut plus être **réassigné** à une autre image. `ingestion:3f2a9c1` désignera toujours la même image : traçabilité et sécurité (personne ne remplace une image en douce). Conséquence : on tague par **SHA de commit**, jamais `latest`. |
+| **Chiffrement** | clé gérée par Google | comme pour le bucket ; CMEK inutile ici |
+| **Analyse des failles** (Docker) | **désactivée** | elle exige l'API *Container Scanning* et coûte environ **0,26 $ par image analysée**. On scannera plutôt les images **gratuitement dans la CI** (par ex. avec Trivy). |
+| **Règles de nettoyage** (Docker) | voir ci-dessous | éviter l'accumulation d'images, donc de coûts |
+
+**Les règles de nettoyage (*cleanup policies*)**
+
+Chaque push ajoute une image. Sans nettoyage, le stockage (et la facture) grossit indéfiniment. Les règles :
+- une règle **Supprimer** (*Delete*) désigne ce qu'on **peut** effacer, selon l'âge et l'état du tag ;
+- une règle **Conserver** (*Keep*) **protège** des artefacts. Elle **l'emporte** sur les règles de suppression.
+
+Pour `opspilot-docker` :
+| Nom | Type | Condition | Effet |
+|---|---|---|---|
+| `delete-older-than-30d` | Supprimer | tout état de tag, plus ancien que **30 jours** | les vieilles images partent… |
+| `keep-10-most-recent` | Conserver | les **10 versions** les plus récentes | … sauf les 10 dernières, gardées quel que soit leur âge (pour un retour arrière) |
+
+**Simulation (*dry run*) ou suppression réelle ?** En mode **simulation**, GCP **journalise** ce qu'il aurait
+supprimé, sans rien effacer. C'est le bon réflexe sur un dépôt qui contient déjà des images en production. Notre
+dépôt étant vide, on choisit directement **Supprimer les artefacts**.
+
+Pour `opspilot-python` : **aucune règle de nettoyage**. Les versions d'un paquet doivent rester disponibles, car
+d'anciens services peuvent en dépendre. Les tags immuables ne s'appliquent pas : un dépôt Python refuse de toute
+façon de republier une même version.
+
+#### 🖥️ Console : créer les deux dépôts
+
+☰ → **Artifact Registry** → **Dépôts** → **Créer un dépôt**
+
+**Dépôt 1 : `opspilot-docker`**
+1. **Nom** : `opspilot-docker`
+2. **Format** : **Docker**
+3. **Mode** : **Standard**
+4. **Type d'emplacement** : **Région**, puis `europe-west1 (Belgique)`
+5. **Description** : `Docker images of the OpsPilot services (dev).`
+6. **Libellés** : `project` = `opspilot`, `environment` = `dev`, `managed_by` = `console`
+7. **Tags immuables** : **Activé**
+8. **Chiffrement** : **Clé gérée par Google**
+9. **Analyse des failles** : **Désactivé**
+10. **Règles de nettoyage** : choisir **Supprimer les artefacts**, puis **Ajouter une règle** deux fois :
+    - `delete-older-than-30d` : type **Suppression conditionnelle**, état du tag **Tout état de tag**, plus ancien que **30d** ;
+    - `keep-10-most-recent` : type **Conserver les versions les plus récentes**, nombre à conserver **10**.
+11. **Créer**
+
+**Dépôt 2 : `opspilot-python`**
+1. **Nom** : `opspilot-python`, **Format** : **Python**, **Mode** : **Standard**
+2. **Région** `europe-west1`, **Description** : `Internal Python packages of OpsPilot (dev).`
+3. Mêmes **libellés**, clé gérée par Google, **aucune** règle de nettoyage
+4. **Créer**
+
+#### ⌨️ gcloud (équivalent, pour référence)
+
+```bash
+gcloud artifacts repositories create opspilot-docker \
+  --repository-format=docker --location=europe-west1 \
+  --description="Docker images of the OpsPilot services (dev)." \
+  --labels=project=opspilot,environment=dev,managed_by=gcloud \
+  --immutable-tags --disable-vulnerability-scanning
+
+gcloud artifacts repositories set-cleanup-policies opspilot-docker \
+  --location=europe-west1 --policy=cleanup-policy.json     # sans --dry-run = suppression réelle
+
+gcloud artifacts repositories create opspilot-python \
+  --repository-format=python --location=europe-west1 \
+  --description="Internal Python packages of OpsPilot (dev)." \
+  --labels=project=opspilot,environment=dev,managed_by=gcloud
+```
+Contenu de `cleanup-policy.json` :
+```json
+[
+  {"name": "delete-older-than-30d", "action": {"type": "Delete"},
+   "condition": {"tagState": "any", "olderThan": "30d"}},
+  {"name": "keep-10-most-recent", "action": {"type": "Keep"},
+   "mostRecentVersions": {"keepCount": 10}}
+]
+```
+
+#### ✅ Vérification
+```bash
+gcloud artifacts repositories list --location=europe-west1
+gcloud artifacts repositories describe opspilot-docker --location=europe-west1
+```
+Points à contrôler : `format: DOCKER`, `mode: STANDARD_REPOSITORY`, `dockerConfig.immutableTags: true`,
+les `labels`, les deux `cleanupPolicies`, et `cleanupPolicyDryRun` absent ou `false`.
+
+**Le service agent apparaît** : la création du premier dépôt fait naître le compte géré par Google
+`service-<NUMÉRO_DU_PROJET>@gcp-sa-artifactregistry.iam.gserviceaccount.com`, avec le rôle
+`roles/artifactregistry.serviceAgent`. Visible dans **IAM** en cochant « Inclure les attributions de rôles
+fournies par Google ».
+
+**🔎 Ce que la vérification a montré** (création console du 2026-12-23)
+
+| Point | Attendu | Obtenu | Leçon |
+|---|---|---|---|
+| Format, mode, région | DOCKER / PYTHON, `STANDARD_REPOSITORY`, `europe-west1` | ✅ conforme | |
+| Tags immuables | `immutableTags: true` | ✅ | |
+| Analyse des failles | désactivée | ✅ `SCANNING_DISABLED` (« API containerscanning.googleapis.com is not enabled ») | sans l'API, aucun scan ni aucun coût |
+| Libellés | 3 libellés | ✅ | |
+| Nom de la règle Keep | `keep-10-most-recent` | ⚠️ `' keep-10-most-recent'` (**espace** au début) | une faute de saisie invisible dans la console, visible dans `describe` |
+| État du tag (règle Delete) | tout état de tag (`ANY`) | ⚠️ `TAGGED` | seules les images **taguées** seraient nettoyées ; les images **sans tag** (push échoués, couches orphelines) s'accumuleraient |
+| `olderThan` | 30 jours | ✅ `2592000s` | l'API exprime les durées **en secondes** (30 × 86 400) |
+| Dépôt Python | aucune règle | ✅, mais `cleanupPolicyDryRun: true` | la console active la **simulation** par défaut ; sans règle, aucun effet |
+| Service agent | créé au premier dépôt | ✅ `service-<NUMÉRO>@gcp-sa-artifactregistry.iam.gserviceaccount.com`, rôle `roles/artifactregistry.serviceAgent` | |
+
+**🎯 Leçon ClickOps vs IaC** : dans la console, une espace parasite ou un mauvais choix dans une liste déroulante
+passe inaperçu, et rien ne le trace. Avec Terraform, la valeur est **écrite, relue en revue de code et
+versionnée**. C'est exactement pour ça qu'on code l'infrastructure.
+
+#### 🗑️ Supprimer les dépôts (avant de les recréer avec Terraform)
+
+- **Console** : Artifact Registry → Dépôts → cocher le dépôt → **Supprimer** → confirmer.
+- **gcloud** : `gcloud artifacts repositories delete opspilot-docker --location=europe-west1`
+
+⚠️ Supprimer un dépôt supprime **tous ses artefacts**, sans soft delete. Ici les dépôts sont vides.
+
+#### ⚠️ Pièges
+- **Région et format sont définitifs** : une erreur oblige à supprimer et recréer le dépôt.
+- **Tags immuables et `latest`** : un deuxième `docker push ...:latest` est **refusé**. C'est voulu : on tague par SHA.
+- **Analyse des failles** : l'activer active l'API *Container Scanning*, qui facture **chaque image poussée**.
+- **Règles de nettoyage** : elles s'exécutent en **arrière-plan** (environ une fois par jour), pas immédiatement.
+- **Authentification Docker** : pour pousser depuis le PC, il faudra `gcloud auth configure-docker europe-west1-docker.pkg.dev`.
+  On le verra au Sprint 1.
+
+#### 💰 Coût
+- **0,5 Go gratuits** par mois (par compte de facturation), puis environ **0,10 $ par Go et par mois**.
+- Transfert **gratuit** vers Cloud Run dans la **même région**.
+- Un dépôt vide ne coûte rien.
+
+**🎯 À retenir pour un entretien** : « Artifact Registry stocke les images de la CI. Un dépôt par format, dans la
+même région que Cloud Run. Tags immuables et tags par SHA de commit pour la traçabilité, des règles de nettoyage
+pour maîtriser les coûts, et le scan de vulnérabilités dans la CI. »
+
+**Équivalences** : sur Azure, **Azure Container Registry** (ACR) pour Docker et **Azure Artifacts** pour Python.
+Sur AWS, **ECR** pour Docker et **CodeArtifact** pour Python.
+
+---
+
+### 3c-bis. Recréer les dépôts avec Terraform
+
+**Objectif** : écrire les deux dépôts en code, lire le `plan`, puis lancer le premier `apply` du projet.
+
+#### Anatomie d'un bloc `resource`
+
+```hcl
+resource "google_artifact_registry_repository" "docker" {
+#        └── type de ressource (provider_service_objet) ┘  └── nom LOCAL, dans le code uniquement
+  repository_id = "opspilot-docker"     # argument simple : le nom RÉEL dans GCP
+  docker_config {                       # bloc imbriqué : un groupe d'options
+    immutable_tags = true
+  }
+}
+```
+- Le **type** dit quelle ressource créer : `google_` (provider) + `artifact_registry_repository` (objet).
+- Le **nom local** (`docker`) sert seulement à **y faire référence** dans le code :
+  `google_artifact_registry_repository.docker.registry_uri`. Il n'apparaît pas dans GCP.
+- Les **arguments** : certains sont **obligatoires** (`repository_id`, `format`), d'autres **optionnels**, et
+  certains sont **calculés** par GCP après la création (`registry_uri`, `create_time`). Ceux-là ne s'écrivent pas,
+  ils se **lisent**.
+- La **documentation** de chaque ressource se trouve sur le Registry : *registry.terraform.io → hashicorp/google →
+  Resources → google_artifact_registry_repository*. On peut aussi lire le schéma localement avec
+  `terraform providers schema -json`.
+
+#### Fichier `artifact_registry.tf`
+
+```hcl
+# Docker images of the OpsPilot services, pulled by Cloud Run.
+resource "google_artifact_registry_repository" "docker" {
+  repository_id = "opspilot-docker"
+  location      = var.region
+  format        = "DOCKER"
+  mode          = "STANDARD_REPOSITORY"
+  description   = "Docker images of the OpsPilot services (${var.environment})."
+
+  docker_config {
+    immutable_tags = true
+  }
+
+  vulnerability_scanning_config {
+    enablement_config = "DISABLED"
+  }
+
+  cleanup_policy_dry_run = false
+
+  cleanup_policies {
+    id     = "delete-older-than-30d"
+    action = "DELETE"
+    condition {
+      tag_state  = "ANY"
+      older_than = "2592000s" # 30 days
+    }
+  }
+
+  cleanup_policies {
+    id     = "keep-10-most-recent"
+    action = "KEEP"
+    most_recent_versions {
+      keep_count = 10
+    }
+  }
+}
+
+# Internal Python packages (opspilot-common), published by the CI.
+resource "google_artifact_registry_repository" "python" {
+  repository_id = "opspilot-python"
+  location      = var.region
+  format        = "PYTHON"
+  mode          = "STANDARD_REPOSITORY"
+  description   = "Internal Python packages of OpsPilot (${var.environment})."
+
+  vulnerability_scanning_config {
+    enablement_config = "DISABLED"
+  }
+}
+```
+
+**Les points qui méritent une explication**
+- **`"${var.environment}"`** : c'est l'**interpolation**, qui insère la valeur d'une variable dans une chaîne. Le résultat
+  ici est `"... (dev)."`.
+- **Pas de `labels`** : le `default_labels` du provider ajoute automatiquement `project`, `environment` et
+  `managed_by = "terraform"` à chaque ressource. Après l'apply, deux attributs calculés les montrent :
+  `terraform_labels` (libellés venant de Terraform) et `effective_labels` (tous les libellés présents dans GCP).
+- **`older_than = "2592000s"`** : on écrit la durée **comme l'API la renvoie** (en secondes). Avec `"30d"`, GCP
+  répondrait `2592000s`, et Terraform pourrait voir une différence à chaque `plan` (un *diff perpétuel*).
+- **`cleanup_policies` répété deux fois** : un bloc qui peut apparaître plusieurs fois, une fois par règle.
+- **`vulnerability_scanning_config = DISABLED`** : sans ce bloc, la valeur serait `INHERITED`, et le scan
+  démarrerait (de façon payante) le jour où quelqu'un activerait l'API Container Scanning. On écrit donc le choix
+  **explicitement**.
+- **Les écarts de la création console disparaissent** : le nom de la règle est écrit sans espace, l'état du tag
+  est `ANY`, et `cleanup_policy_dry_run` est explicite. Tout est visible et relu.
+- **`deletion_policy`** (non utilisé) : `"PREVENT"` ferait échouer tout `destroy` ou remplacement de la ressource.
+  C'est un garde-fou à mettre **en prod**. En dev, on garde la valeur par défaut, `"DELETE"`.
+
+#### Fichier `outputs.tf`
+
+```hcl
+output "docker_repository_uri" {
+  description = "Base URI for pushing and pulling Docker images."
+  value       = google_artifact_registry_repository.docker.registry_uri
+}
+
+output "python_repository_uri" {
+  description = "Base URI of the internal Python package repository."
+  value       = google_artifact_registry_repository.python.registry_uri
+}
+```
+Un **output** affiche une valeur après l'`apply`, et la rend lisible par `terraform output`, par d'autres
+configurations ou par la CI. Ici, c'est l'adresse des dépôts, que la CI utilisera pour `docker push`. Sa valeur
+est `(known after apply)` dans le plan, car GCP la calcule à la création.
+
+#### Lire un `terraform plan`
+
+```
+Terraform will perform the following actions:
+
+  # google_artifact_registry_repository.docker will be created
+  + resource "google_artifact_registry_repository" "docker" {
+      + format        = "DOCKER"
+      + registry_uri  = (known after apply)
+      ...
+    }
+
+Plan: 2 to add, 0 to change, 0 to destroy.
+```
+
+| Symbole | Signification |
+|---|---|
+| `+` | **création** |
+| `~` | **modification sur place** (la ressource reste la même) |
+| `-` | **suppression** |
+| `-/+` | **remplacement** : suppression **puis** recréation. ⚠️ Pour un dépôt, ça veut dire perdre ses images |
+| `(known after apply)` | valeur calculée par GCP à la création |
+| `# forces replacement` | l'argument modifié ne peut pas changer sur place (par ex. `location`, `format`) |
+
+**Le réflexe** : lire **la dernière ligne** (`Plan: X to add, Y to change, Z to destroy`) et **chercher les
+`destroy` et les `-/+`** avant tout `apply`.
+
+**Ce que le premier plan d'OpsPilot a montré**
+- **`goog-terraform-provisioned = "true"`** : un libellé que l'on n'a **pas écrit**. Le provider google (depuis la v6)
+  l'ajoute automatiquement à toutes les ressources créées par Terraform. Il permet à Google, et à toi dans la console,
+  de savoir qu'une ressource vient de Terraform. On peut le désactiver dans le provider avec
+  `add_terraform_attribution_label = false`, mais il n'y a aucune raison de le faire.
+- **`terraform_labels`** = les libellés gérés par Terraform (les tiens + `default_labels` + celui ci-dessus).
+  **`effective_labels`** = tous les libellés qui seront présents dans GCP. Ici, les deux sont identiques.
+- **`deletion_policy = "DELETE"`** : la valeur par défaut, affichée même si on ne l'a pas écrite.
+- **`package_name_prefixes = []`, `tag_prefixes = []`…** : les options non renseignées apparaissent avec leur valeur
+  vide par défaut. Ce n'est pas une erreur.
+- **`# (1 unchanged attribute hidden)`** : Terraform masque les attributs sans valeur, ici `newer_than`.
+- **`Changes to Outputs`** : les outputs aussi apparaissent dans le plan, en `(known after apply)`.
+- **La note sur `-out`** : sans plan enregistré, `apply` **recalcule** un nouveau plan. Si quelque chose a changé
+  entre-temps (un collègue, la console), le plan appliqué pourrait différer de celui qu'on a lu. En local, on relit
+  le plan réaffiché par `apply` avant de taper `yes`. En CI, on utilise `-out`.
+
+#### `terraform apply`
+
+```bash
+terraform apply
+```
+1. Terraform **recalcule le plan** et l'affiche.
+2. Il demande `Enter a value:`. Il faut taper **`yes`** en entier (toute autre réponse annule).
+3. Il **verrouille** le state, crée les ressources (en parallèle quand c'est possible), **écrit le state** dans le
+   bucket, puis libère le verrou.
+4. Il affiche `Apply complete! Resources: 2 added, 0 changed, 0 destroyed.` et les **outputs**.
+
+💡 En CI, on enregistre le plan (`terraform plan -out=tfplan`), puis on applique **exactement** ce plan
+(`terraform apply tfplan`), sans question. Ce qui a été relu est bien ce qui est appliqué.
+
+#### ✅ Vérification
+```bash
+terraform output                    # les URI des deux dépôts
+terraform state list                # les ressources gérées : les 2 dépôts
+terraform plan                      # doit redonner "No changes" : le code et la réalité sont alignés
+gcloud artifacts repositories describe opspilot-docker --location=europe-west1
+```
+Dans `describe`, les libellés doivent montrer `managed_by: terraform`.
+Dans le bucket, `envs/dev/default.tfstate` a une **nouvelle version** (le versioning garde l'ancienne, vide).
+
+**Ce que le bucket a montré après le premier apply** (`gcloud storage ls --all-versions -l gs://.../envs/dev/`)
+```
+   181  11:28:59  default.tfstate#...   ← state vide, créé par terraform init
+  6492  13:47:19  default.tfstate#...   ← state après apply : les 2 dépôts (version actuelle)
+   243  11:28:58  default.tflock#...    ← verrou posé par init
+   256  11:30:51  default.tflock#...    ← verrou posé par le 1er plan
+   256  13:41:08  default.tflock#...    ← verrou posé par le 2e plan
+   257  13:46:43  default.tflock#...    ← verrou posé par apply
+```
+- **Le verrou est visible.** Chaque `init`, `plan` et `apply` crée un objet `default.tflock` (qui contient qui
+  verrouille, quand et avec quelle opération), puis le **supprime** à la fin. Grâce au versioning, ces verrous
+  supprimés restent en **versions non actuelles**. On voit ainsi l'historique de chaque opération Terraform.
+- **`plan` n'écrit pas le state**, il le lit seulement. Seuls `init` (state vide) et `apply` ont créé des versions de
+  `default.tfstate`.
+- La **règle de cycle de vie** (`numNewerVersions: 10`) borne aussi les vieux verrous : au-delà de 10 versions plus
+  récentes, ils sont purgés.
+- **Verrou resté bloqué** (Terraform tué pendant un apply) : `Error acquiring the state lock`. Il faut d'abord
+  vérifier que personne d'autre ne travaille, puis lancer `terraform force-unlock <LOCK_ID>`.
+
+#### ⚠️ Pièges
+- **`Error 409: already exists`** : un dépôt du même nom existe déjà (par ex. pas supprimé de la console). Il faut le
+  supprimer, ou l'**importer**.
+- **Diff perpétuel** : un `plan` qui propose toujours `~` sur la même valeur signale un format différent entre le
+  code et l'API (par ex. `30d` contre `2592000s`).
+- **Modifier `location` ou `format`** entraîne un `-/+` (remplacement), donc la perte des artefacts.
+- **Ne plus modifier ces dépôts dans la console** : ce serait de la **dérive** (*drift*), que le prochain `plan`
+  proposerait d'annuler.
+
+💰 **Coût** : dépôts vides, donc 0 €.
+
+**🎯 À retenir pour un entretien** : « Je lis toujours la ligne de résumé du plan et je cherche les destroy et
+les remplacements avant d'appliquer. En CI, on applique le plan enregistré. Les options importantes (scan,
+dry run) sont écrites explicitement, plutôt que laissées aux valeurs par défaut. »
+
+---
+
 ## Journal des commandes : qui a fait quoi
 
 Trace chronologique de **chaque action** du projet : qui l'a faite, où, pourquoi, et avec quel résultat.
@@ -1152,6 +1600,21 @@ a vérifié.
 | 21 | 12-23 | 3b | 👤 | ⌨️ | ✏️ | `terraform init` (dans `infra/terraform/envs/dev`) | brancher le backend gcs, télécharger le provider, créer le lock file | ✅ provider 8.12.0, `envs/dev/default.tfstate` créé dans le bucket |
 | 22 | 12-23 | 3b | 🤖 | 💬 | 👁️ | lecture de `.terraform.lock.hcl` et `.terraform/terraform.tfstate`, `gcloud storage ls -r gs://...`, `terraform validate`, `git status` | vérifier le résultat de l'init | ✅ config valide, `.terraform/` ignoré par Git |
 | 23 | 12-23 | 3b | 👤 | ⌨️ | 👁️ | `terraform plan` | prouver que toute la chaîne fonctionne | ✅ `No changes. Your infrastructure matches the configuration.` |
+| 24 | 12-23 | 3b | 🤖 | 💬 | ✏️ | `git rm .gitkeep` + `git commit` → `bff108c` (5 fichiers `.tf`/`.tfvars`, lock file, carnet) | sauvegarder l'étape 3b | ✅ CRLF convertis en LF par `.gitattributes` |
+| 25 | 12-23 | 3c | 🤖 | 💬 | 👁️ | `gcloud artifacts repositories list --location=europe-west1` + état des API `containerscanning` / `ondemandscanning` | état initial avant la création manuelle | 0 dépôt, API de scan désactivées |
+| 26 | 12-23 | 3c | 👤 | 🖥️ | ✏️ | Artifact Registry → Créer un dépôt : `opspilot-docker` (Docker, Standard, `europe-west1`, libellés, tags immuables, scan désactivé, 2 règles de nettoyage) et `opspilot-python` (Python, Standard, `europe-west1`, libellés) | apprendre la création dans la console | ✅ 2 dépôts créés |
+| 27 | 12-23 | 3c | 🤖 | 💬 | 👁️ | `gcloud artifacts repositories list` + `describe opspilot-docker` / `opspilot-python` | vérifier chaque option | ✅ dans l'ensemble. ⚠️ règle Keep nommée `' keep-10-most-recent'` (espace) ; règle Delete en `TAGGED` au lieu de `ANY` ; Python en `cleanupPolicyDryRun: true` (défaut console) |
+| 28 | 12-23 | 3c | 🤖 | 💬 | 👁️ | `gcloud projects get-iam-policy ... --filter="bindings.members~artifactregistry"` | voir le service agent apparu | ✅ `service-<NUMÉRO>@gcp-sa-artifactregistry...` avec `roles/artifactregistry.serviceAgent` |
+| 29 | 12-23 | 3c | 👤 | — | — | **décision** : garder le dépôt Python (publication de `opspilot-common` par la CI) | démontrer la publication d'un paquet interne | ✅ |
+| 30 | 12-23 | 3c | 👤 | 🖥️ | ✏️ | Artifact Registry → Dépôts → suppression de `opspilot-docker` et `opspilot-python` | repartir de zéro avant Terraform | ✅ |
+| 31 | 12-23 | 3c | 🤖 | 💬 | 👁️ | `gcloud artifacts repositories list` + IAM du service agent | vérifier la suppression | ✅ 0 dépôt ; le service agent reste (lié au projet, pas aux dépôts) |
+| 32 | 12-23 | 3c-bis | 🤖 | 💬 | 👁️ | `terraform providers schema -json` (schéma de `google_artifact_registry_repository`) | donner les noms d'arguments exacts du provider 8.12.0 | ✅ `vulnerability_scanning_config`, `registry_uri`, `deletion_policy`… |
+| 33 | 12-23 | 3c-bis | 👤 | 📝 | ✏️ | écriture de `artifact_registry.tf` (2 dépôts) et `outputs.tf` (2 URI) | décrire les dépôts en code | ✅ |
+| 34 | 12-23 | 3c-bis | 👤 | ⌨️ | 👁️ | `terraform plan` | voir ce que Terraform va créer | ✅ `Plan: 2 to add, 0 to change, 0 to destroy.` + libellé automatique `goog-terraform-provisioned` |
+| 35 | 12-23 | 3c-bis | 🤖 | 💬 | 👁️ | `terraform fmt -check -diff` + `terraform validate` | relire le code | ✅ formaté et valide |
+| 36 | 12-23 | 3c-bis | 👤 | ⌨️ | ✏️ | `terraform apply` → `yes` | **premier apply** : créer les 2 dépôts par Terraform | ✅ `2 added, 0 changed, 0 destroyed` |
+| 37 | 12-23 | 3c-bis | 🤖 | 💬 | 👁️ | `terraform state list`, `terraform output`, `terraform plan -detailed-exitcode -lock=false` | vérifier le state, les outputs et l'absence de dérive | ✅ 2 ressources, 2 URI, plan sans changement (code 0) |
+| 38 | 12-23 | 3c-bis | 🤖 | 💬 | 👁️ | `gcloud artifacts repositories describe` (×2) + `gcloud storage ls --all-versions -l gs://.../envs/dev/` | vérifier côté GCP et l'historique du state | ✅ options exactes, `managed_by: terraform` ; 2 versions du state (181 o → 6 492 o) et 4 verrous historisés |
 
 ---
 
@@ -1191,7 +1654,19 @@ a vérifié.
 | **Déclaratif** | On décrit le résultat voulu, l'outil calcule les étapes (opposé : impératif, un script d'étapes) |
 | **Lock file** | `.terraform.lock.hcl` : versions exactes et empreintes des providers, à committer |
 | **`~>`** | Contrainte de version « pessimiste » : seul le dernier chiffre indiqué peut augmenter |
-| **Label** | Étiquette `clé = valeur` sur une ressource GCP (facturation, tri) ; « tag » sur Azure et AWS |
+| **Label** | « **Libellé** » dans la console FR. Étiquette `clé = valeur` sur une ressource GCP (facturation, tri) ; « tag » sur Azure et AWS |
+| **Tag (GCP)** | *Resource Manager tag* : étiquette de **gouvernance** (conditions IAM, Organization Policies), à ne pas confondre avec un libellé |
+| **Artefact** | Produit d'un build : image Docker, paquet Python (wheel), npm… |
+| **Dépôt (repository)** | Conteneur d'artefacts d'un seul format, dans une région (Artifact Registry) |
+| **Tag immuable** | Un tag d'image ne peut plus être réassigné à une autre image |
+| **Cleanup policy** | Règle de nettoyage automatique des artefacts (Delete / Keep), avec mode simulation (*dry run*) |
+| **goog-terraform-provisioned** | Libellé ajouté automatiquement par le provider google aux ressources créées par Terraform |
+| **Output** | Valeur exposée par Terraform après `apply` (`terraform output`), lisible par la CI ou d'autres configs |
+| **Interpolation** | `"${...}"` : insérer une valeur (variable, attribut) dans une chaîne |
+| **Attribut calculé** | Valeur fournie par le provider après création (`registry_uri`) : se lit, ne s'écrit pas |
+| **Diff perpétuel** | Un `plan` qui propose toujours la même modification, car le code et l'API n'écrivent pas la valeur de la même façon |
+| **Drift (dérive)** | Écart entre le code et la réalité, souvent dû à une modification faite dans la console |
+| **Import (Terraform)** | Faire adopter par Terraform une ressource créée hors de Terraform, sans la recréer |
 | **Lifecycle (cycle de vie)** | Règles automatiques de GCS (supprimer, changer de classe) selon l'âge, le nombre de versions… |
 | **Classe de stockage** | Standard, Nearline, Coldline, Archive : moins cher à stocker, plus cher à lire |
 | **Moindre privilège** | N'accorder à une identité que les droits strictement nécessaires à sa tâche |
@@ -1216,6 +1691,8 @@ a vérifié.
 | Provider Terraform | `hashicorp/google` | `hashicorp/azurerm` | `hashicorp/aws` |
 | IaC native | Infrastructure Manager (Terraform managé) | Bicep / ARM | CloudFormation / CDK |
 | Étiquettes de ressources | Labels | Tags | Tags |
+| Registre d'images Docker | Artifact Registry (format Docker) | Azure Container Registry (ACR) | ECR |
+| Dépôt de paquets (Python, npm…) | Artifact Registry (format Python…) | Azure Artifacts | CodeArtifact |
 | Blocage de l'accès public | Public access prevention | `allowBlobPublicAccess = false` | S3 Block Public Access |
 
 *(Ce tableau sera complété à chaque nouveau service.)*
@@ -1264,5 +1741,9 @@ terraform fmt [-check]            # formater (ou vérifier le format)
 terraform validate                # vérifier la syntaxe, sans appel à GCP
 terraform plan                    # afficher l'écart code / réalité
 terraform apply                   # appliquer (après confirmation "yes")
+terraform state list              # ressources gérées par ce state
+terraform output                  # valeurs des outputs
+terraform plan -detailed-exitcode # code retour : 0 = rien à faire, 2 = changements, 1 = erreur (utile en CI)
+terraform force-unlock <LOCK_ID>  # ⚠️ libérer un verrou bloqué, si personne d'autre ne travaille
 terraform providers lock -platform=windows_amd64 -platform=linux_amd64   # lock file multi-OS
 ```
