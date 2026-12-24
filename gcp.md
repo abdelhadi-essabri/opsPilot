@@ -23,6 +23,7 @@
   - [3d. Le service account deployer](#3d-le-service-account-deployer)
   - [3d-bis. Le deployer en Terraform](#3d-bis-le-deployer-en-terraform)
   - [Checklist de sécurité avant publication GitHub](#-avant-de-publier-un-repo-dinfra-sur-github--checklist-de-sécurité)
+  - [Publication sur GitHub](#-publication-sur-github-2026-12-24)
 - [Journal des commandes : qui a fait quoi](#journal-des-commandes--qui-a-fait-quoi)
 - [Glossaire](#glossaire)
 - [Équivalences GCP ↔ Azure ↔ AWS](#équivalences-gcp--azure--aws)
@@ -2031,6 +2032,84 @@ rien n'est publié.
 **Si un secret a été poussé** : le **révoquer immédiatement** (supprimer la clé côté GCP). Le retirer de l'historique
 ne suffit pas, car il a pu être copié entre-temps.
 
+### 🚀 Publication sur GitHub (2026-12-24)
+
+Repo public : https://github.com/abdelhadi-essabri/opsPilot
+
+**Le déroulé, dans l'ordre (une action, une validation)**
+
+```
+ github.com                      PC (Git)                                   GitHub
+ ──────────                      ────────                                   ──────
+ 1. "Keep my email private"
+    + "Block command line
+      pushes that expose my email"
+ 2. repo PUBLIC et VIDE ───────► 3. ls-remote : le repo existe et est vide
+                                 4. audit : e-mail perso hors métadonnées ?
+                                 5. filter-branch : e-mail → noreply
+                                 6. comparer l'arbre avant / après
+                                 7. user.email local → noreply
+                                 8. supprimer refs/original + revérifier
+                                 9. audit complet (secrets + données perso)
+                                10. remote add origin
+                                11. push -u origin main ──────────────────► main publiée
+                                12. ls-remote : hash distant = hash local ◄─┘
+```
+
+**Réécrire l'e-mail des commits (avant le premier push uniquement)**
+
+```bash
+git filter-branch --env-filter '
+  if [ "$GIT_AUTHOR_EMAIL" = "ancien@mail" ]; then export GIT_AUTHOR_EMAIL="<id>+<login>@users.noreply.github.com"; fi
+  if [ "$GIT_COMMITTER_EMAIL" = "ancien@mail" ]; then export GIT_COMMITTER_EMAIL="<id>+<login>@users.noreply.github.com"; fi
+' -- --all
+```
+
+- Les **hashes de tous les commits changent**, parce qu'un hash couvre aussi l'auteur. Le **contenu** ne change pas :
+  on le prouve en comparant `git rev-parse <ancien>^{tree}` et `git rev-parse main^{tree}`, qui doivent être
+  identiques. Le hash d'**arbre** (*tree*) ne dépend que des fichiers.
+- Git garde l'ancien historique dans `refs/original/`. C'est le filet de sécurité : on le supprime
+  (`git update-ref -d refs/original/refs/heads/main`) une fois le résultat vérifié.
+- Il ne faut **jamais** réécrire un historique déjà poussé et partagé : les clones des autres divergent. Ici, rien
+  n'était publié.
+- `git filter-repo` est l'outil recommandé aujourd'hui, mais il faut l'installer. `filter-branch` est intégré à Git
+  et suffit pour quelques commits.
+- **Penser au `user.email` local** (`git config --local user.email <noreply>`), sinon le **prochain** commit
+  réintroduit l'ancien e-mail. GitHub refuserait alors le push, grâce à l'option « Block command line pushes ».
+
+**Audit final : ce qui a été cherché dans tous les fichiers de tous les commits**
+
+| Catégorie | Motif cherché (`git grep -iE ... $(git rev-list main)`) |
+|---|---|
+| Clés et certificats | `BEGIN .* PRIVATE KEY`, `"private_key"`, `"client_email"` (clé JSON de SA) |
+| Jetons | `AIza…` (clé API Google), `ya29.` (jeton OAuth), `ghp_` / `github_pat_`, `AKIA…`, `sk-…` |
+| Secrets en dur | `password\|secret\|token\|api_key = …` |
+| Identifiants GCP sensibles | ID de facturation `XXXXXX-XXXXXX-XXXXXX`, numéro de projet ou d'organisation (10 à 13 chiffres) |
+| Données personnelles | toutes les adresses e-mail, nom, chemins `C:\Users\<nom>`, IP, téléphone |
+| Fichiers supprimés | `git log --name-only` : chemins présents dans l'historique mais plus dans `git ls-files` |
+
+Résultat : rien de sensible. Les seuls faux positifs sont des hashes de `uv.lock` qui ressemblent à des numéros de téléphone.
+
+⚠️ **Pièges**
+- **`127.0.0.1 a refusé de se connecter`** au moment du login GitHub. Git Credential Manager ouvre le navigateur, puis
+  GitHub renvoie vers un mini-serveur **local** (`127.0.0.1:<port>`). Sur un poste d'entreprise, un proxy ou une
+  politique de sécurité peut bloquer cette redirection, et le push reste bloqué sur « please complete authentication ».
+  **Solution : le *device code***, qui ne passe pas par localhost :
+  `git -c credential.gitHubAuthModes=device push -u origin main`. On saisit le code affiché sur
+  https://github.com/login/device. Le jeton est ensuite enregistré dans le Gestionnaire d'identification Windows.
+- Une commande qui attend une saisie interactive (login, code) doit être lancée **par toi**, avec `!` dans Claude Code.
+  Sinon, la fenêtre ou le code risque de ne pas s'afficher.
+- Créer le repo GitHub **vide** (ni README, ni licence, ni `.gitignore`), sinon le premier push est refusé : les deux
+  historiques n'ont pas d'ancêtre commun.
+
+🎯 **À retenir**
+- Avant de publier, on audite **tout l'historique**, pas seulement la dernière version : un secret supprimé dans un
+  commit récent reste lisible dans les anciens.
+- Un ID de projet, un nom de bucket ou l'e-mail d'un service account sont des **identifiants**, pas des identifiants
+  de connexion. Sans permission IAM, ils ne donnent aucun accès.
+- Le *device flow* OAuth sert à se connecter quand le navigateur ne peut pas joindre l'application (serveur sans
+  écran, proxy, SSH). C'est aussi lui qu'utilisent `gh auth login` et `gcloud auth login --no-browser`.
+
 ---
 
 ## Journal des commandes : qui a fait quoi
@@ -2042,7 +2121,7 @@ a vérifié.
 **Légende**
 - **Qui** : 👤 **toi** (création ou modification de ressources, commandes interactives) ou 🤖 **Claude**
   (vérifications en lecture seule, documentation, commits Git locaux).
-- **Où** : 🖥️ console GCP, ⌨️ PowerShell sur le PC, 💬 Claude Code (terminal Git Bash du PC), 📝 éditeur.
+- **Où** : 🖥️ console GCP, 🌐 site github.com, ⌨️ PowerShell sur le PC, 💬 Claude Code (terminal Git Bash du PC), 📝 éditeur.
 - **Type** : ✏️ **écriture** (crée ou modifie quelque chose) ou 👁️ **lecture** (consulte seulement).
 
 ### Sprint 0, étapes 1 à 2f (avant le 2026-12-22) : reconstitué
@@ -2124,6 +2203,18 @@ a vérifié.
 | 57 | 12-23 | GitHub | 👤 | — | — | **décisions** : repo **public** (portfolio, CI gratuite) ; e-mail des commits remplacé par l'adresse **noreply** GitHub avant le premier push | ne pas exposer l'e-mail personnel | ✅ |
 | 58 | 12-23 | pause | 🤖 | 💬 | 👁️ | `gcloud services list --enabled` + `gcloud storage du -s gs://...tfstate` + taille des dépôts AR | vérifier qu'aucune ressource ne coûte pendant la pause | ✅ aucune API de calcul (ni Compute, ni Cloud Run) ; bucket 11 Ko ; dépôts vides. Rien à désactiver |
 | 59 | 12-23 | pause | 🤖 | 💬 | ✏️ | `git commit` du carnet (checklist de sécurité, journal 52-59) | sauvegarder avant la pause | ✅ (hash : voir `git log`) |
+| 60 | 12-24 | GitHub | 🤖 | 💬 | 👁️ | `git log` / `git remote -v` / e-mails auteur et committer | revérifier l'état après la pause | ✅ 9 commits, aucun remote, Gmail sur les 9 commits |
+| 61 | 12-24 | GitHub | 👤 | 🌐 github.com | ✏️ | Settings → Emails : « Keep my email private » + « Block command line pushes… » ; création du repo **public vide** `opsPilot` | préparer la publication | ✅ adresse noreply obtenue |
+| 62 | 12-24 | GitHub | 🤖 | 💬 | 👁️ | `git ls-remote <url>` + `git grep` du Gmail dans les fichiers et les messages de tout l'historique | le repo existe-t-il et est-il vide ? le Gmail est-il ailleurs que dans les métadonnées ? | ✅ repo vide ; Gmail seulement dans les métadonnées |
+| 63 | 12-24 | GitHub | 🤖 | 💬 | ✏️ | `git filter-branch --env-filter '…' -- --all` | remplacer le Gmail par l'adresse noreply sur les 9 commits | ✅ dernier commit `312eaba` → `049b351` ; arbre identique (`4a80bcc`) avant et après |
+| 64 | 12-24 | GitHub | 🤖 | 💬 | ✏️ | `git config --local user.email <noreply>` | que les prochains commits n'exposent pas le Gmail | ✅ le global reste inchangé |
+| 65 | 12-24 | GitHub | 🤖 | 💬 | ✏️ | `git update-ref -d refs/original/refs/heads/main` + revérification | supprimer la sauvegarde contenant l'ancien e-mail | ✅ seule `refs/heads/main` reste ; 0 Gmail |
+| 66 | 12-24 | GitHub | 🤖 | 💬 | ✏️ | `git remote add origin https://github.com/abdelhadi-essabri/opsPilot.git` | relier le repo local à GitHub | ✅ |
+| 67 | 12-24 | GitHub | 🤖 | 💬 | 👁️ | audit complet : clés, jetons, secrets, ID de facturation, numéros, e-mails, chemins, IP, téléphone, fichiers supprimés (demandé par toi) | rien de sensible dans le repo public | ✅ rien ; `terraform.tfvars` ne contient que l'ID du projet |
+| 68 | 12-24 | GitHub | 🤖 | 💬 | ✏️ | `git push -u origin main` | publier | ❌ bloqué sur « please complete authentication » ; le navigateur affiche « 127.0.0.1 a refusé de se connecter » (redirection OAuth vers localhost bloquée). Push arrêté, rien envoyé |
+| 69 | 12-24 | GitHub | 👤 | 💬 (`!`) | ✏️ | `git -c credential.gitHubAuthModes=device push -u origin main` + code saisi sur github.com/login/device | publier sans passer par localhost | ✅ `[new branch] main -> main` |
+| 70 | 12-24 | GitHub | 🤖 | 💬 | 👁️ | `git ls-remote origin` + `git status -sb` | vérifier la publication | ✅ `origin/main` = `049b351` = `main` local |
+| 71 | 12-24 | GitHub | 🤖 | 💬 | ✏️ | rédaction de la section « Publication sur GitHub » + journal 60-71 + `git commit` / `git push` | documenter | (voir `git log`) |
 
 ---
 
@@ -2273,4 +2364,14 @@ terraform output                  # valeurs des outputs
 terraform plan -detailed-exitcode # code retour : 0 = rien à faire, 2 = changements, 1 = erreur (utile en CI)
 terraform force-unlock <LOCK_ID>  # ⚠️ libérer un verrou bloqué, si personne d'autre ne travaille
 terraform providers lock -platform=windows_amd64 -platform=linux_amd64   # lock file multi-OS
+
+# --- Git / GitHub ---
+git ls-remote <URL>                         # le repo distant existe ? quelles branches ? (vide = rien en retour)
+git log --format='%ae | %ce' | sort | uniq -c   # e-mails auteur / committer de l'historique
+git grep -inE "<motif>" $(git rev-list main)    # chercher dans TOUS les commits, pas seulement la version actuelle
+git rev-parse <commit>^{tree}               # hash du contenu seul (identique = mêmes fichiers)
+git config --local user.email <noreply>     # e-mail pour ce repo seulement
+git remote add origin <URL>
+git push -u origin main                     # premier push + suivi de origin/main
+git -c credential.gitHubAuthModes=device push   # login GitHub par code si localhost est bloqué
 ```
